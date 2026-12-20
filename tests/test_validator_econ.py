@@ -25,6 +25,7 @@ from proto.draw import weighted_rank
 from proto.schemas import Attestation, InferenceJob, JobResult, PouwCommitment, ValidatorVote
 from shard.transport import NodeIdentity
 from validator.judge import JudgeValidator
+from haruhi_wallet.tx import build_signed_transfer
 from wallet.bond import build_signed_bond
 from wallet.selfpay import SelfPayRefused, check_request, rank_miners
 
@@ -560,6 +561,105 @@ class SyncSafetyTests(_ChainEnv):
             self.sync(other)
         self.assertEqual(cm.exception.status_code, 409)
         self.assertEqual(chain_node._blocks[-1]["hash"], tip)
+
+    def send(self, to: str, atoms: int, nonce: int = 0) -> str:
+        tx = build_signed_transfer(keypair=self.store.keypair("payer"), from_address=self.payer,
+                                   to_address=to, atoms=atoms, fee_atoms=1000, nonce=nonce)
+        chain_node.tx_send(tx)
+        return tx.txid
+
+    def limit(self, blocks: int) -> None:
+        self.patch("MAX_REORG_BLOCKS", blocks)
+        self.patch("FINALITY_BLOCKS", blocks + 1)
+
+    def test_a_reorg_of_exactly_the_limit_is_adopted_one_more_is_refused(self) -> None:
+        self.grow(4)  # tip 5
+        self.limit(2)
+        refused = self.fork(keep=2, extra=5)  # would replace 3 blocks
+        adopted = self.fork(keep=3, extra=4)  # replaces 2
+        with self.assertRaises(HTTPException) as cm:
+            self.sync(refused)
+        self.assertEqual(cm.exception.status_code, 409)
+        self.assertEqual(self.sync(adopted)["replaced"], 2)
+        self.assertEqual(chain_node._blocks[-1]["hash"], adopted[-1]["hash"])
+
+    def test_final_means_no_sync_can_replace_it(self) -> None:
+        self.grow(4)  # tip 5
+        self.limit(2)
+        with chain_node._chain_lock:
+            self.assertEqual([chain_node._final_locked(h) for h in range(6)], [True] * 4 + [False] * 2)
+        b3 = chain_node.get_block("3")
+        self.assertEqual((b3["confirmations"], b3["final"]), (3, True))
+        other = self.fork(keep=2, extra=5)  # replaces block 3: refused
+        with self.assertRaises(HTTPException):
+            self.sync(other)
+        self.assertEqual(chain_node._blocks[3]["hash"], b3["block"]["hash"])
+        self.assertFalse(chain_node.get_block("4")["final"])
+        self.assertTrue(self.sync(self.fork(keep=3, extra=4))["synced"])  # block 4 was not final
+
+    def test_a_checkpointed_block_is_final_at_any_depth(self) -> None:
+        self.grow(2)  # tip 3
+        self.assertFalse(chain_node.get_block("3")["final"])
+        self.patch("CHECKPOINTS", {3: chain_node._blocks[3]["hash"]})
+        self.assertTrue(chain_node.get_block("3")["final"])
+        self.assertEqual(chain_node.consensus()["finality"]["checkpoint_height"], 3)
+
+    def test_balances_roll_back_and_the_orphaned_transfer_returns_to_the_mempool(self) -> None:
+        dest = self.store.create("dest").address
+        self.grow(1)  # tip 2
+        other = self.fork(keep=2, extra=3)  # forks below the block that will hold the transfer
+        txid = self.send(dest, 5_000)
+        self.grow(1)  # tip 3: the transfer is confirmed
+        self.assertEqual(chain_node._balances.get(dest), 5_000)
+        self.assertEqual(chain_node.get_tx(txid)["confirmations"], 1)
+        out = self.sync(other)
+        self.assertEqual((out["replaced"], out["requeued"]["spends"]), (1, 1))
+        self.assertEqual(chain_node._balances.get(dest, 0), 0)  # rolled back
+        self.assertEqual(chain_node._nonces.get(self.payer, 0), 0)  # the spend is undone too
+        status = chain_node.get_tx(txid)
+        self.assertEqual((status["status"], status["confirmations"], status["final"]), ("pending", 0, False))
+        self.grow(1)  # confirmed again on the new chain
+        self.assertEqual(chain_node._balances.get(dest), 5_000)
+        self.assertEqual(chain_node.get_tx(txid)["height"], 6)
+
+    def test_a_transfer_the_new_chain_already_holds_is_not_queued_twice(self) -> None:
+        dest = self.store.create("dest").address
+        txid = self.send(dest, 5_000)
+        self.grow(1)  # tip 2 holds the transfer
+        other = self.fork(keep=2, extra=2)  # the peer has it too
+        self.grow(1)
+        out = self.sync(other)
+        self.assertEqual(out["requeued"]["spends"], 0)
+        self.assertNotIn(txid, chain_node._mempool)
+        self.assertEqual(chain_node._balances.get(dest), 5_000)
+
+    def test_waiting_transfers_and_work_survive_a_sync(self) -> None:
+        dest = self.store.create("dest").address
+        self.grow(1)
+        other = self.fork(keep=2, extra=2)  # simply extends our chain
+        txid = self.send(dest, 5_000)
+        chain_node.submit_work(work(self.miner, units=10))
+        queued = [e["job_id"] for e in chain_node._pending_work]
+        out = self.sync(other)
+        self.assertEqual(out["replaced"], 0)
+        self.assertIn(txid, chain_node._mempool)
+        self.assertEqual([e["job_id"] for e in chain_node._pending_work], queued)
+
+    def test_work_from_orphaned_blocks_is_queued_again(self) -> None:
+        self.grow(2)  # tip 3: blocks 2 and 3 hold our miner's work
+        orphaned = [e["job_id"] for b in chain_node._blocks[2:] for e in b["pouw"]["work"]]
+        other = self.fork(keep=1, extra=3)
+        self.sync(other)
+        self.assertEqual([e["job_id"] for e in chain_node._pending_work], orphaned)
+        before = chain_node._balances.get(self.miner, 0)
+        self.assertIsNotNone(chain_node.seal_block(now=tip_time() + INTERVAL))
+        self.assertGreater(chain_node._balances.get(self.miner, 0), before)  # the work is paid on the new chain
+
+    def test_consensus_publishes_the_finality_rule(self) -> None:
+        c = chain_node.consensus()
+        self.assertEqual(c["settings"]["MAX_REORG_BLOCKS"], str(chain_node.MAX_REORG_BLOCKS))
+        self.assertEqual(c["finality"]["blocks"], chain_node.MAX_REORG_BLOCKS + 1)
+        self.assertNotIn("MAX_REORG_BLOCKS", c["not_compared"])
 
     def test_a_chain_that_misses_a_checkpoint_is_refused(self) -> None:
         self.grow(2)  # tip 3

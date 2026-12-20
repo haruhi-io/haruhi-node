@@ -261,7 +261,7 @@ With `--seal` (wallet) / `prompt_sha256` (API), the gateway never sees the promp
 A node syncing from a peer (`/sync`, `/connect`) checks every block: hashes, signatures, committees, payments, rewards, disputes. On top of that ([chain/node.py](../chain/node.py)):
 
 - **Checkpoints.** `CHECKPOINTS="height:hash,..."` pins known blocks; a chain that differs there is refused, on sync and when loading the log. Without one, someone could build a different history from genesis in which their own addresses did all the work and so sit on every committee. Set a checkpoint when signed work is switched on, and from time to time after. A new node trusts its checkpoints, as in most chains.
-- **Reorg limit.** A sync may replace at most `MAX_REORG_BLOCKS` (100) of the node's own blocks.
+- **Reorg limit and finality.** A sync may replace at most `MAX_REORG_BLOCKS` (100) of the node's own blocks, so a block with 101 confirmations is final ([WALLET.md](WALLET.md) "Finality"). It is a compared consensus setting. Transactions and work in replaced blocks, and everything that was waiting, are queued again if still valid on the new chain.
 - **No future blocks.** A block dated more than `MAX_BLOCK_FUTURE_S` (120 s) ahead is refused, so a chain can't be padded with blocks that haven't had time to exist.
 - **Admin key.** With `CHAIN_ADMIN_KEY` set, `/sync` and `/connect` need it in `X-Admin-Key`.
 

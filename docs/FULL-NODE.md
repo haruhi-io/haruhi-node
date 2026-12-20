@@ -61,6 +61,34 @@ different settings it logs the differences and adopts nothing. Run
 with notice on haruhi.io; a change you weren't told about is worth asking
 about before you accept it.
 
+## After a testnet reset
+
+A reset starts the chain again from block 0, and your node doesn't follow it
+on its own. Two things stop it. Its saved chain shares only block 0 with the
+new one, and a node never replaces more than 100 of its own blocks, so every
+sync is refused ("peer chain forks … blocks back"). A reset usually changes
+`/consensus` too, so the settings no longer match. Either way the log shows
+`following … failed` and the height stops moving.
+
+Resets are announced on the [Haruhi Discord](https://discord.gg/3xyjzrzSRB).
+After one, update the code, delete the saved chain and fetch the settings
+again. With Docker:
+
+```sh
+cd haruhi-node && git pull
+cd deploy/follower
+docker compose down -v           # deletes only this node's copy of the chain
+python3 ../../scripts/consensus_env.py https://gateway.haruhi.io/chain > consensus.env
+docker compose up -d --build
+```
+
+Without Docker, stop the node, `git pull`, delete the `CHAIN_DATA` file
+(`data/follower/chain.jsonl.gz` in the example above), run
+`consensus_env.py` again, load it, and start the node.
+
+The node then checks the new chain from block 0. Compare `/health` with ours
+as above.
+
 ## Run a gateway on your node
 
 A gateway (`python -m gateway.app`) with `CHAIN_URL` set to your follower

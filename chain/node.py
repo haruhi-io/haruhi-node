@@ -118,6 +118,9 @@ if UNBOND_DELAY_BLOCKS <= DISPUTE_WINDOW_BLOCKS:
     # before a dispute can land.
     raise SystemExit("UNBOND_DELAY_BLOCKS must be longer than DISPUTE_WINDOW_BLOCKS")
 MAX_REORG_BLOCKS = int(os.getenv("MAX_REORG_BLOCKS", "100"))
+# Finality: a block with more than MAX_REORG_BLOCKS confirmations,
+# or at or below a checkpoint this node holds, can't be replaced by any sync.
+FINALITY_BLOCKS = MAX_REORG_BLOCKS + 1
 MAX_FUTURE_S = int(os.getenv("MAX_BLOCK_FUTURE_S", "120"))
 CHAIN_ADMIN_KEY = os.getenv("CHAIN_ADMIN_KEY", "")
 PEER_ID = os.getenv("PEER_ID", f"node-{uuid.uuid4().hex[:8]}")
@@ -1431,6 +1434,8 @@ _CONSENSUS_INTS = (
     "POUW_ACTIVATION_HEIGHT", "SIGNED_WORK_FROM_HEIGHT", "BLOCK_INTERVAL_S", "MAX_WORK_PER_BLOCK",
     "FEE_REQUIRED_FROM_HEIGHT", "BURN_FLOOR_WORK_TARGET", "BURN_FLOOR_WINDOW_BLOCKS",
     "BURN_FLOOR_ADAPTIVE_FROM_HEIGHT", "MIN_TX_FEE_ATOMS", "HTLC_MIN_BLOCKS", "HTLC_MAX_BLOCKS",
+    # Nodes with different limits would split on a deep fork, and the published finality is this + 1.
+    "MAX_REORG_BLOCKS",
 )
 _COMMITTEE_SETTINGS = {
     # environment name -> chain.committee attribute
@@ -1480,7 +1485,21 @@ def consensus() -> dict[str, Any]:
     settings = consensus_settings()
     compared = {k: v for k, v in settings.items() if k not in CONSENSUS_NOT_COMPARED}
     digest = hashlib.sha256(json.dumps(compared, sort_keys=True).encode()).hexdigest()
-    return {"settings": settings, "not_compared": list(CONSENSUS_NOT_COMPARED), "sha256": digest}
+    return {"settings": settings, "not_compared": list(CONSENSUS_NOT_COMPARED), "sha256": digest,
+            "finality": finality_info()}
+
+
+def finality_info() -> dict[str, Any]:
+    """The published finality rule (docs/WALLET.md "Finality")."""
+    with _chain_lock:
+        anchor = checkpoint_anchor(_blocks)
+    return {"blocks": FINALITY_BLOCKS, "max_reorg_blocks": MAX_REORG_BLOCKS,
+            "block_interval_s": BLOCK_INTERVAL_S, "checkpoint_height": anchor}
+
+
+def _final_locked(height: int) -> bool:
+    """Whether the block at `height` can no longer be replaced on this node."""
+    return _blocks[-1]["height"] - height + 1 >= FINALITY_BLOCKS or height <= checkpoint_anchor(_blocks)
 
 
 @app.get("/rest/block/{block_hash}.json")
@@ -2280,7 +2299,8 @@ def get_block(ref: str) -> dict[str, Any]:
             raise HTTPException(404, "block not found")
         txids = [_block_entry_txid(e, b["height"]) for e in b.get("tx") or []]
         tip = _blocks[-1]["height"]
-        return {"tip_height": tip, "confirmations": tip - b["height"] + 1, "block": b, "txids": txids}
+        return {"tip_height": tip, "confirmations": tip - b["height"] + 1, "final": _final_locked(b["height"]),
+                "block": b, "txids": txids}
 
 
 # Coins issued by the schedule up to a height, kept incrementally: (height, atoms).
@@ -2429,7 +2449,7 @@ def get_tx(txid: str) -> dict[str, Any]:
                     return {"txid": txid, "status": "confirmed", "kind": _entry_kind(e),
                             "height": b["height"], "block_hash": b["hash"], "time": b.get("time", 0),
                             "index": i, "tip_height": tip, "confirmations": tip - b["height"] + 1,
-                            "entry": e}
+                            "final": _final_locked(b["height"]), "entry": e}
         for pool in (_mempool, _htlc_pool):
             tx = pool.get(txid)
             if tx is not None:
@@ -2437,7 +2457,7 @@ def get_tx(txid: str) -> dict[str, Any]:
                 # TransferTx -> transfer, HtlcLockTx -> htlc_lock: the names blocks use.
                 name = type(tx).__name__.removesuffix("Tx")
                 kind = "".join("_" + c.lower() if c.isupper() and j else c.lower() for j, c in enumerate(name))
-                return {"txid": txid, "status": "pending", "kind": kind, "confirmations": 0,
+                return {"txid": txid, "status": "pending", "kind": kind, "confirmations": 0, "final": False,
                         "tip_height": _blocks[-1]["height"], "entry": body}
     raise HTTPException(404, "transaction not found")
 
@@ -2657,6 +2677,87 @@ def sync_from_peer(body: SyncRequest, x_admin_key: str | None = Header(default=N
     return _sync_from(body.peer_url)
 
 
+_SPEND_TYPES = {"transfer": TransferTx, "htlc_lock": HtlcLockTx, "bond": BondTx}
+_SETTLE_TYPES = {"htlc_claim": HtlcClaimTx, "htlc_refund": HtlcRefundTx, "htlc_release": HtlcReleaseTx}
+
+
+def _pools_locked() -> tuple:
+    """What is waiting for a block, before a sync rebuilds state (which empties the pools)."""
+    return dict(_mempool), dict(_htlc_pool), dict(_dispute_pool), dict(_reveal_pool), list(_pending_work)
+
+
+def _requeue_locked(pools: tuple, replaced: list[dict[str, Any]]) -> dict[str, int]:
+    """After a sync: queue again what the new chain does not hold and is still valid on it.
+
+    That is everything that was waiting (`pools`, from `_pools_locked`) and the contents of the
+    blocks the sync replaced (`replaced`), as a reorg does in Bitcoin: a transfer that was in an
+    orphaned block goes back to the mempool instead of vanishing. Each one is checked again
+    against the new state, so one the new chain already holds (its nonce is used) or can no
+    longer pay for is dropped. Work goes back too, with its payment: a job-bound payment is only
+    valid in its job's block, so it is kept only while its job is queued. Stale work (a
+    committee or seed the new chain no longer accepts) is dropped by seal_block as usual.
+    """
+    mempool, htlc_pool, disputes, reveals, work = pools
+    spends: dict[str, Any] = dict(mempool)
+    settles: dict[str, Any] = dict(htlc_pool)
+    disputes, reveals = dict(disputes), dict(reveals)
+    orphaned: list[dict[str, Any]] = []
+    for b in replaced:
+        for t in b.get("tx") or []:
+            for kind, cls in _SPEND_TYPES.items():
+                if t.get(kind):
+                    tx = cls.model_validate(t[kind])
+                    spends.setdefault(tx.txid, tx)
+            for kind, cls in _SETTLE_TYPES.items():
+                if t.get(kind):
+                    tx = cls.model_validate(t[kind])
+                    settles.setdefault(tx.txid, tx)
+            if t.get("dispute"):
+                disputes.setdefault(dispute_id(t["dispute"]), t["dispute"])
+            if t.get("reveal"):
+                reveals.setdefault(t["reveal"]["job_id"], t["reveal"])
+        orphaned.extend(e for e in (b.get("pouw") or {}).get("work") or [] if not is_pruned(e))
+    queued: set[str] = set()
+    jobs: list[dict[str, Any]] = []
+    for e in orphaned + work:  # orphaned work is older, so it goes first
+        if e["job_id"] not in validator.seen_job_ids and e["job_id"] not in queued:
+            queued.add(e["job_id"])
+            jobs.append(e)
+    payments = {e["payment_txid"] for e in jobs if e.get("payment_txid")}
+    back = {"spends": 0, "settles": 0, "disputes": 0, "reveals": 0}
+    for txid, tx in sorted(spends.items(), key=lambda kv: (kv[1].from_address, kv[1].nonce)):
+        if getattr(tx, "job_commitment", "") and txid not in payments:
+            continue  # its job is gone: on its own it would make the block invalid
+        try:
+            _admit_tx_locked(tx)
+            back["spends"] += 1
+        except ValueError:
+            pass
+    for tx in settles.values():
+        try:
+            _admit_settle_locked(tx)
+            back["settles"] += 1
+        except ValueError:
+            pass
+    height = _blocks[-1]["height"] + 1
+    for did, d in disputes.items():
+        try:
+            err = _check_dispute(d, height)[0]
+        except Exception:  # noqa: BLE001 - it cites a block the new chain doesn't have
+            err = "invalid"
+        if not err:
+            _dispute_pool[did] = d
+            back["disputes"] += 1
+    for jid, r in reveals.items():
+        if not _check_reveal_tx(r, height):
+            _reveal_pool[jid] = r
+            back["reveals"] += 1
+    # A job whose payment did not make it back is dropped by seal_block; keep the queue in order.
+    _pending_work[:] = jobs
+    back["jobs"] = len(jobs)
+    return back
+
+
 def _sync_from(peer_url: str, http: Any = None) -> dict[str, Any]:
     """Fetch a peer's chain and adopt it if it is longer and fully valid (see /sync)."""
     import httpx
@@ -2719,6 +2820,7 @@ def _sync_from(peer_url: str, http: Any = None) -> dict[str, Any]:
             vwindow.push_block(block)
         old = list(_blocks)
         held = dict(_held)  # running self-pay jobs keep their reservations
+        pools = _pools_locked()
         _blocks.clear()
         _blocks.append(_genesis)
         _blocks.extend(remote[1:])
@@ -2727,9 +2829,11 @@ def _sync_from(peer_url: str, http: Any = None) -> dict[str, Any]:
         except ValueError as exc:
             _blocks[:] = old
             _rebuild_state_locked()
+            _requeue_locked(pools, [])
+            _held.update(held)
             raise HTTPException(400, f"peer chain has an invalid transfer: {exc}") from exc
-        # Keep queued work that the new chain has not already paid for.
-        _pending_work[:] = [e for e in _pending_work if e["job_id"] not in validator.seen_job_ids]
+        # Reorg: what was waiting, and what was in our replaced blocks, goes back if still valid.
+        requeued = _requeue_locked(pools, old[common + 1:])
         for txid, (tx, exp, gw) in sorted(held.items(), key=lambda kv: kv[1][0].nonce):
             try:
                 _admit_tx_locked(tx)  # still valid on the new chain?
@@ -2745,6 +2849,8 @@ def _sync_from(peer_url: str, http: Any = None) -> dict[str, Any]:
             "synced": True,
             "local_height": _blocks[-1]["height"],
             "blocks": len(_blocks),
+            "replaced": local_height - common,
+            "requeued": requeued,
         }
 
 

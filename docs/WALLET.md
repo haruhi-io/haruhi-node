@@ -136,13 +136,35 @@ Chain API:
 - `GET /tx/mempool`
 - `GET /wallet/nonce/{address}`
 - `GET /wallet/history/{address}` (newest first, `limit` up to 500)
-- `GET /tx/{txid}`: one transaction or settled work event, confirmed (with its block and `confirmations`) or pending (`confirmations` 0)
-- `GET /block/{height or hash}`: one block, with each entry's id in `txids` and its `confirmations`
+- `GET /tx/{txid}`: one transaction or settled work event, confirmed (with its block, `confirmations` and `final`) or pending (`confirmations` 0)
+- `GET /block/{height or hash}`: one block, with each entry's id in `txids`, its `confirmations` and `final`
 - `GET /supply`: coins that exist now (`exists_atoms`: spendable plus locked in swaps, deposits and held mining pay), what the schedule has issued (`scheduled_atoms`) and the difference burned (`removed_atoms`), all in atoms (1 HRH = 10^8)
 - `GET /blocks?summary=true&before=N`: small per-block summaries, newest first, for paging back
 
 The read routes are public through the gateway at `https://gateway.haruhi.io/chain/...`;
 the block explorer at haruhi.io/explorer reads them.
+
+### Finality
+
+**A block is final after 101 confirmations** (`MAX_REORG_BLOCKS` + 1), or once it is at or
+below a checkpoint the node holds. `final: true` on `/tx` and `/block` says so, and
+`GET /consensus` publishes the rule under `finality`. Blocks come at most one a minute
+and only when there is work, so 101 confirmations take at least 101 minutes.
+
+Why it holds: a node adopts another chain only if it is longer, fully valid, and replaces
+at most `MAX_REORG_BLOCKS` (100) of the node's own blocks. A block with 101 confirmations
+would take a 101-block reorg to replace, which every node refuses. `MAX_REORG_BLOCKS` is a
+consensus setting, compared like the others, so every node uses the same depth.
+
+Before that depth a transaction can still move. If a reorg replaces its block, its balance
+change is undone and the transaction goes back to the mempool, if it is still valid on the new
+chain (as in Bitcoin). It confirms again in a later block, with a new height and
+confirmation count. Work in a replaced block goes back in the queue too, with its payment.
+
+What it does not cover: a brand-new node with no chain of its own adopts the longest
+valid chain it is shown, so it relies on its checkpoints (`CHECKPOINTS`, [FULL-NODE.md](FULL-NODE.md)).
+For a deposit, wait for `final: true`; for a small amount, fewer confirmations may do,
+at the risk that a reorg moves it.
 
 An encrypted wallet file: `python -m wallet encrypt` (scrypt, then AES-256-GCM). Commands then ask for the passphrase, or read it from the file named in `HARUHI_PASSPHRASE_FILE`. On mainnet a wallet can't be written unencrypted.
 

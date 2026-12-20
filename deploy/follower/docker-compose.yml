@@ -1,0 +1,25 @@
+# A full node that follows the public chain (docs/FULL-NODE.md).
+#   python3 ../../scripts/consensus_env.py https://gateway.haruhi.io/chain > consensus.env
+#   docker compose up -d
+# It makes no blocks: it adopts the upstream's blocks after checking each one,
+# and refuses to run if consensus.env differs from the upstream's /consensus.
+services:
+  chain:
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.chain
+    command: ["python", "-m", "chain.node"]
+    env_file: [consensus.env]
+    environment:
+      PORT: "8332"
+      UPSTREAM_URL: ${UPSTREAM_URL:-https://gateway.haruhi.io/chain}
+      CHAIN_DATA: /data/chain.jsonl.gz
+      PEER_ID: ${PEER_ID:-follower}
+      # /rpc stays off without a password; set one only if you use it.
+      RPC_PASSWORD: ${RPC_PASSWORD:-}
+      UPNP: "0"
+    volumes: [chain-data:/data]
+    ports: ["127.0.0.1:8332:8332"]
+    restart: unless-stopped
+volumes:
+  chain-data:

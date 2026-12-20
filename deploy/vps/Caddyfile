@@ -1,0 +1,5 @@
+# Everything on one VPS: Caddy terminates HTTPS and applies the shared routes.
+{$DOMAIN} {
+	encode gzip
+	import /etc/caddy/routes.caddy
+}

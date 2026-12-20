@@ -1,0 +1,9 @@
+[Unit]
+Description=Every 5 minutes: refill the testnet gateway wallet from miner earnings
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,12 @@
+[Unit]
+Description=Haruhi: encrypted off-box backup of the home stack
+Requires=docker.service
+After=docker.service haruhi-stack.service network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=haruhi
+WorkingDirectory=/opt/haruhi/deploy/home
+ExecStart=/bin/bash /opt/haruhi/deploy/home/backup.sh
+TimeoutStartSec=900

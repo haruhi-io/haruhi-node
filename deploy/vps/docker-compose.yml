@@ -1,0 +1,135 @@
+# Haruhi public testnet on one VPS: chain + 3 validators + gateway,
+# behind Caddy (automatic HTTPS). Only 80/443 are published; the chain's write
+# endpoints stay on the private compose network (see Caddyfile).
+#
+#   cp .env.example .env   # set DOMAIN, keys
+#   docker compose up -d --build
+#
+# Miners join with deploy/miner (or `python -m miner.launch --gateway https://$DOMAIN`).
+name: haruhi
+
+# Only chain builds the image; the other services reuse its tag. If every
+# service carried `build:`, compose would build the same tag in parallel and
+# the first install would fail with "image already exists".
+x-node: &node
+  image: ${NODE_IMAGE:-haruhi-node:local}
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: "20m", max-file: "5" }
+
+services:
+  chain:
+    <<: *node
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.node
+    command: ["python", "-m", "chain.node"]
+    environment:
+      PORT: "8332"
+      NETWORK: ${NETWORK:-testnet}
+      POUW_MAGIC: ${POUW_MAGIC:?set POUW_MAGIC in .env}
+      PEER_ID: ${PEER_ID:-haruhi-seed-1}
+      CHAIN_DATA: /data/chain.jsonl.gz
+      ZMQ_BIND: tcp://0.0.0.0:28332
+      FEE_REQUIRED_FROM_HEIGHT: ${FEE_REQUIRED_FROM_HEIGHT:-200}
+      # Signed work: from this height every job needs the
+      # miner's signed receipt and signed votes from a chain-drawn committee.
+      # Off until set. Before setting it: bootstrap validators below hold keys,
+      # and BOOTSTRAP_VALIDATORS lists their addresses (docker compose logs validator1).
+      SIGNED_WORK_FROM_HEIGHT: ${SIGNED_WORK_FROM_HEIGHT:-1000000000000}
+      BOOTSTRAP_VALIDATORS: ${BOOTSTRAP_VALIDATORS:-}
+      # Validator deposits, pay and slashing (chain/committee.py). Off until
+      # set; validators should bond (`python -m wallet bond`) before it starts.
+      VALIDATOR_BOND_FROM_HEIGHT: ${VALIDATOR_BOND_FROM_HEIGHT:-1000000000000}
+      VALIDATOR_BOND_ATOMS: ${VALIDATOR_BOND_ATOMS:-10000000000}
+      # Spot checks (proto/trace.py): from this height every job commits to a
+      # logit trace. Needs signed work, and miners on a build that records
+      # traces. MINER_BOND_ATOMS > 0 makes mining need a deposit (default: none).
+      SPOT_CHECK_FROM_HEIGHT: ${SPOT_CHECK_FROM_HEIGHT:-1000000000000}
+      MINER_BOND_ATOMS: ${MINER_BOND_ATOMS:-0}
+      # Founder cap (chain/committee.py, docs/validators.md): from this height
+      # our addresses together (FOUNDER_ADDRESSES plus the bootstrap validators)
+      # hold at most FOUNDER_CAP_PERCENT of the committee draw weight. Off until set.
+      FOUNDER_ADDRESSES: ${FOUNDER_ADDRESSES:-}
+      FOUNDER_CAP_FROM_HEIGHT: ${FOUNDER_CAP_FROM_HEIGHT:-1000000000000}
+      FOUNDER_CAP_PERCENT: ${FOUNDER_CAP_PERCENT:-10}
+      # Wind-down: 1 refuses new hash-locks; claims and refunds still work.
+      HTLC_LOCKS_CLOSED: ${HTLC_LOCKS_CLOSED:-0}
+      # Sync safety: pinned blocks ("height:hash,..."), and a key for /sync and /connect.
+      CHECKPOINTS: ${CHECKPOINTS:-}
+      CHAIN_ADMIN_KEY: ${CHAIN_ADMIN_KEY:-}
+      # Adaptive burn floor: bootstrap work per block, and the
+      # height it starts at on a chain that predates it (0 = from genesis).
+      BURN_FLOOR_WORK_TARGET: ${BURN_FLOOR_WORK_TARGET:-1000}
+      BURN_FLOOR_ADAPTIVE_FROM_HEIGHT: ${BURN_FLOOR_ADAPTIVE_FROM_HEIGHT:-0}
+      RPC_PASSWORD: ${RPC_PASSWORD:?set RPC_PASSWORD in .env}
+    volumes: [chain-data:/data]
+
+  validator1: &validator
+    <<: *node
+    command: ["python", "-m", "validator.service"]
+    environment: { PORT: "8101", VALIDATOR_WALLET: /data/validator.json, HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}" }
+    volumes: [validator1-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
+  validator2:
+    <<: *validator
+    environment: { PORT: "8102", VALIDATOR_WALLET: /data/validator.json, HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}" }
+    volumes: [validator2-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
+  validator3:
+    <<: *validator
+    environment: { PORT: "8103", VALIDATOR_WALLET: /data/validator.json, HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}" }
+    volumes: [validator3-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
+
+  gateway:
+    <<: *node
+    command: ["python", "-m", "gateway.app"]
+    environment:
+      HARUHI_PASSPHRASE_FILE: ${HARUHI_PASSPHRASE_FILE:-}   # key passphrase (VPS.md "Encrypted keys")
+      PORT: "8080"
+      POUW_MAGIC: ${POUW_MAGIC}
+      CHAIN_URL: http://chain:8332
+      VALIDATOR_URLS: http://validator1:8101,http://validator2:8102,http://validator3:8103
+      LOCAL_MINER: "0"            # this box routes; outside miners do the work
+      DEFAULT_MODEL: ${DEFAULT_MODEL:-tinyllama-1.1b-q4}
+      LEDGER_PATH: /data/rewards.db
+      # No wallet and no API keys: every job is paid by whoever asks, from
+      # their own wallet. The admin key is for blocking abusive payers.
+      BLOCKLIST_PATH: /data/blocklist.db
+      # OFAC SDN address screening: refreshed daily, last good copy kept here.
+      SANCTIONS_PATH: /data/sdn_addresses.json
+      SANCTIONS_REFRESH_HOURS: ${SANCTIONS_REFRESH_HOURS:-24}
+      # Clickwrap terms: empty TERMS_VERSION asks for nothing (testnet). Set it
+      # before the first mainnet job; acceptances are logged in TERMS_LOG_PATH.
+      TERMS_VERSION: ${TERMS_VERSION:-}
+      # Wind-down: a public notice, and 1 to refuse new jobs.
+      GATEWAY_NOTICE: ${GATEWAY_NOTICE:-}
+      GATEWAY_CLOSED: ${GATEWAY_CLOSED:-0}
+      TERMS_LOG_PATH: /data/terms.db
+      GATEWAY_ADMIN_KEY: ${GATEWAY_ADMIN_KEY:?set GATEWAY_ADMIN_KEY in .env}
+      # Paid self-pay jobs wait for this many validators outside our own
+      # addresses in the chain's pool (0 = no check).
+      SELF_PAY_MIN_OUTSIDE_VALIDATORS: ${SELF_PAY_MIN_OUTSIDE_VALIDATORS:-0}
+    volumes: [gateway-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
+    depends_on: [chain, validator1, validator2, validator3]
+
+  caddy:
+    image: caddy:2.8.4
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ../caddy/routes.caddy:/etc/caddy/routes.caddy:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on: [gateway, chain]
+
+volumes:
+  chain-data:
+  validator1-data:
+  validator2-data:
+  validator3-data:
+  gateway-data:
+  caddy-data:
+  caddy-config:

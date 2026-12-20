@@ -1,0 +1,10 @@
+[Unit]
+Description=Haruhi: outside uptime check of the public gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /usr/local/sbin/haruhi-uptime-check
+SuccessExitStatus=1
+TimeoutStartSec=60

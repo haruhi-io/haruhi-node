@@ -1,0 +1,11 @@
+FROM python:3.12-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY proto ./proto
+COPY chain ./chain
+# chain.node checks signatures and addresses with the wallet code.
+COPY wallet ./wallet
+ENV PYTHONPATH=/app
+EXPOSE 8332 28332
+CMD ["python", "-m", "chain.node"]

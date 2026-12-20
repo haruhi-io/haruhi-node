@@ -1,0 +1,62 @@
+# Home side: no TLS (the WireGuard tunnel is already encrypted, and the edge
+# VPS does HTTPS for the public). This is where the allowlist is enforced, so
+# even a compromised VPS can only reach the public routes.
+{
+	auto_https off
+	admin off
+	servers {
+		# The edge VPS (WireGuard EDGE_WG_IP from .env, default 10.8.0.1)
+		# passes on the real client IP in X-Forwarded-For, overwriting whatever
+		# a client sent. Trust only it, so {client_ip} is the visitor, not the
+		# edge. It must match the edge's tunnel address, or every visitor
+		# shares the edge's rate limit.
+		trusted_proxies static {$EDGE_WG_IP:10.8.0.1}/32
+		client_ip_headers X-Forwarded-For
+	}
+}
+
+:80 {
+	# Per-IP limits. Over the limit: 429 with Retry-After.
+	# Miners poll in a loop (about 3 polls a minute per slot, plus results),
+	# so their zone is wide enough for a household of several miners.
+	# IPv6 is grouped by /64, since one connection gets a whole /64.
+	rate_limit {
+		zone jobs {
+			match {
+				path /v1/jobs /v1/jobs/*
+			}
+			key {client_ip}
+			events 30
+			window 1m
+			ipv6_prefix 64
+		}
+		zone miner {
+			match {
+				path /v1/miner/*
+			}
+			key {client_ip}
+			events 600
+			window 1m
+			ipv6_prefix 64
+		}
+		zone chain {
+			match {
+				path /chain/*
+			}
+			key {client_ip}
+			events 120
+			window 1m
+			ipv6_prefix 64
+		}
+		zone other {
+			match {
+				not path /v1/jobs /v1/jobs/* /v1/miner/* /chain/*
+			}
+			key {client_ip}
+			events 240
+			window 1m
+			ipv6_prefix 64
+		}
+	}
+	import /etc/caddy/routes.caddy
+}

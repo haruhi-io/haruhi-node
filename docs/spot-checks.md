@@ -1,0 +1,217 @@
+# Spot checks: how we verify AI answers
+
+Status: **Tier 1 built 2026-11-28, off until `SPOT_CHECK_FROM_HEIGHT` is set.** The first section says what exists and what was measured; the design note from 2026-11-17 follows, kept for its reasoning. Tier 2 (exact replay on pinned configs) is not built.
+
+## What is built
+
+Code: [proto/trace.py](../proto/trace.py) (the rule and the checks), [miner/batch_engine.py](../miner/batch_engine.py) (traced sampling, replay), [miner/worker.py](../miner/worker.py) (`reveal`, `post_due_reveals`, `spot_check`), [chain/committee.py](../chain/committee.py) and [chain/node.py](../chain/node.py) (selection, reveal transactions, slashing).
+
+1. **Seed in the job.** The gateway draws `sample_seed`; it is part of the job commitment, so the miner can't choose it.
+2. **A public sampling rule, per position.** Candidates are the top 40 logits minus those below `max + ln(0.05)`; the token is `argmax(logit / temperature + G)` with `G` Gumbel noise from `sha256(seed | position | token)` (the Gumbel-max trick, so the distribution is the usual softmax). Temperature 0 is plain argmax. Given the logits at a position, anyone can recompute the token exactly.
+3. **Commit.** The miner records the top-40 ids and logits and the emitted token at every position, builds a Merkle tree over them, and puts `trace_root` and `trace_len` in its signed receipt. From `SPOT_CHECK_FROM_HEIGHT` the chain refuses work without one.
+4. **The chain selects.** The hash of the block after the job's picks `SPOT_CHECK_PERCENT` (5%) of jobs and `SPOT_CHECK_POSITIONS` (8) positions in each (all of them, for an answer shorter than that). Nobody sends a challenge, so there is nobody to accuse of targeting or of not passing one on.
+5. **Reveal on chain, or be slashed.** The miner of a selected job posts those positions (all 40 candidate ids and logits for each, its token list, the Merkle proofs) as a reveal transaction signed with its node key, within `SPOT_REVEAL_BLOCKS` (30). Miners watch for this themselves (`post_due_reveals`, every 20 s, against every chain URL they know) and keep posting until the reveal is in a block. Traces are saved under the miner's data directory, so a restart doesn't lose them. The chain checks, with no model, that the reveal opens the committed trace and that each emitted token is the one the revealed logits and the seed dictate. No valid reveal by the deadline: the block after the deadline must slash the miner's payout address (`SLASH_PERCENT` of its deposit, burned) and take back what the job paid it (below). Every node computes that itself.
+6. **Recompute.** Validators that hold the same model replay the job once, up to the last checked position, and compare their logits with the revealed ones at each. Two thirds of a panel signing "mismatch" (any one position off) slashes the miner the same way, half to whoever brought the check, and takes back the job's pay. Validators without the model abstain. A gateway does this automatically for selected jobs it routed (it holds the prompt); a payer can ask for it with `python -m wallet dispute`.
+
+The checker also confirms the answer text is what the committed tokens spell (after the same stop-string and thinking/harmony clean-up the miner applies), so a miner can't run the real model and return different text.
+
+**Pay is held.** What a job earns its miner, the user's payment and the miner's share of that block's reward, is not spendable for `PAY_HOLD_BLOCKS` (60, about an hour). A miner convicted over that job in the meantime, by silence or by a panel, never gets it: the payment goes back to whoever paid, and the reward share is burned. So a miner with no deposit still loses something, and a cheated user is refunded. A logit dispute has to settle inside that window. (`/wallet/balance` shows `held_atoms`.)
+
+**Who is on the panel.** Validators that mined the same model recently are the ones that hold the file, and the chain can see them: every job records its model. When at least `SPOT_MODEL_PANEL_MIN` (3) of them are eligible, besides the accused miner, they are the panel for step 6, and each counts for its recent work on that model. A conviction needs "mismatch" from at least 3 of them who together did two thirds of *all* recent work on the model, the accused's own work included. Otherwise the panel is drawn from everyone, two thirds of its seats must say "mismatch", and members without the model abstain.
+
+Counting by work is what stops a cheap capture: a model id on a job is only what the miner claims, so three addresses that each mined one job on a rare model would otherwise be the whole panel. With weights, framing a miner takes twice that miner's own work on the model.
+
+**Who is punished.** Penalties fall on a job's payout address, so that address must have agreed to the miner: every receipt carries the payout key's signature over the miner's node key, and the chain refuses work without it. Otherwise anyone could mine in a victim's name, stay silent, and have the victim slashed. A miner that created its own wallet signs this by itself. With an external `MINER_ADDRESS`, run `python -m wallet authorize-miner --node-key <the miner's node key>` where that key lives and give the miner the printed `MINER_AUTH`.
+
+**What a miner refuses.** A traced job whose parameters couldn't go into a reveal later (temperature outside 0 to 100, over 8192 tokens to generate, an over-long id), and any traced job when it runs with `N_PARALLEL=1` (that path records no trace). The gateway bounds temperature (0 to 2) and `max_tokens` (1 to 4096) before a miner ever sees them.
+
+**Selection can't be steered by submitters.** From `SPOT_CHECK_FROM_HEIGHT` every block carries a random salt chosen by the sealer when it seals, inside the block hash. Without it, a miner could try transactions in the next block until its own job isn't picked. (The sealer itself still could; one sealer today.)
+
+**Who may check.** A validator only votes on logits when its own file's sha256 is the one the catalog pins for that model. For an uncatalogued model (`sha256:<hash>` id, see [capacity-market.md](capacity-market.md)) the id is the pin: only machines running that exact file check it, so a rare file mostly gets the reveal and sampling checks alone. A different build of the "same" model would report honest miners as mismatches, so it abstains. A spot dispute doesn't need the job to have been selected: a miner signs any position it is asked for, and a checker only ever votes on a reveal that carries the miner's signature.
+
+**Billing.** The chain refuses a job that bills more tokens than its trace holds, and a checker confirms the billed count is what the committed tokens give.
+
+## What was measured
+
+`python scripts/logit_drift.py` on this project's development PC (16 threads, llama-cpp-python 0.3.36, TinyLlama 1.1B Q4_K_M, 157 positions over 6 prompts):
+
+| Miner generated | Checker replays | Mean \|diff\| per position (worst) | Largest \|diff\| (worst) |
+|---|---|---|---|
+| alone | alone, 1 / 8 / 16 threads | 0.0000 | 0.0000 |
+| alone | with 3 other jobs in its batch | 0.16 | 0.72 |
+| with 3 other jobs in its batch | alone | 0.16 | 0.56 |
+| with 3 other jobs in its batch | with 3 other jobs | 0.19 | 0.53 |
+| **a different build of the same model (Q2_K instead of Q4_K_M)** | | **0.49 at best**, median 1.03 | **1.58 at best**, median 3.1 |
+
+What this says:
+
+- **Thread count does not move the logits at all.** Replaying the miner's steps one token at a time is bit-identical on the same machine.
+- **Other jobs sharing the batch do** (continuous batching, how miners run): up to about 0.2 on average and 0.7 at worst per position. So the tolerance has to cover batch neighbours, not hardware.
+- **The checker must replay token by token.** Decoding the whole prefix as one batch is cheaper but is itself off by 0.16 / 0.61 from step-by-step generation.
+- **A heavier quantization of the same model, the hardest cheat to tell apart, is clearly outside.** With the defaults `LOGIT_MEAN_TOLERANCE = 0.4` and `LOGIT_TOLERANCE = 1.5`, all 157 Q2 positions were caught and no honest position was flagged. A genuinely smaller model is much further away.
+
+**Not measured yet, do before turning it on:**
+
+- **Across CPUs.** Run `logit_drift.py --save ref.json` on one machine and `--against ref.json` on another (the P620 and a miner with AVX-512, say). The margin between honest (0.19 / 0.72) and the tolerances (0.4 / 1.5) is about 2x; cross-CPU drift has to fit inside it or the tolerances move.
+- **The paid models** (Qwen3-8B, gpt-oss-120b) and their quantizations. Tolerances are global today; they may need to be per model.
+- **GPU offload.** Not tried. [MINER.md](MINER.md) welcomes GPU miners and says honest GPU output is paid the same. Once checks are on, a GPU miner's logits are compared with tolerances measured on CPUs, so if GPU drift is larger, an honest GPU miner would be voted a mismatch and slashed. Measure `logit_drift.py --against` with a CUDA build (full and partial offload) before `SPOT_CHECK_FROM_HEIGHT`. If GPU drift doesn't fit, widen the tolerances (if a Q2 build is still caught) or make them per backend. Don't turn checks on in a way that locks GPU miners out.
+
+## Limits
+
+- **A miner without a deposit loses only the job's pay.** `MINER_BOND_ATOMS` (0 by default) can require a deposit to mine at all; that shuts out a new miner with no coins, so it is a choice for later. Miners that also validate already hold a deposit under the same address.
+- **A convicted miner loses its whole reward share for that block,** not only the convicted job's part of it. Its payments for other jobs in the block are untouched.
+- **A model only one operator runs can't be checked on its logits by anyone else** (the 120B on the testnet today: nobody else has the file). Selection, the on-chain reveal, the sampling-rule check and the held pay still apply to it. The fix is a second operator running the model, not code.
+- **A miner doing more than a third of a model's work can't be convicted on its logits** by the others, because they can't reach two thirds of the work without it. That is the price of the rule that protects it from being framed. Selection, the on-chain reveal, the sampling-rule check and the held pay still apply.
+- **Refunds go to whoever signed the payment,** which is always the user: every job is paid from the asker's own wallet.
+- **Job ids** must be 1 to 128 letters, digits, `.`, `_` or `-`, starting with a letter or digit, or the miner refuses the job and the chain refuses the work: a miner looks its jobs up on the chain by id.
+- **Sealed prompts:** only the payer has the prompt, so only the payer can bring step 6. The chain still demands the reveal.
+- **Eight positions per selected job.** A miner that fakes a fraction `f` of its tokens is caught with probability `0.05 x (1 - (1 - f)^8)` per job: 2.8% per job at `f` = 10%, 5% once it fakes most of an answer. Over 100 jobs that is 94% and 99%. Raising `SPOT_CHECK_PERCENT` or `SPOT_CHECK_POSITIONS` costs chain space (a reveal is a few kilobytes per position) and checkers' time.
+- **The end-of-text decision isn't in the trace.** A miner can stop early (and be paid less); it can't change what was emitted.
+- **The one-at-a-time path (`N_PARALLEL=1`) records no trace,** so such a miner refuses traced jobs.
+- **An empty answer has no trace** (the model stopped at once), so it can't be recorded once traces are required. Validators reject empty answers anyway.
+- **A miner cut off from every chain node for the whole reveal window is slashed** like a silent one. It tries each gateway's `/chain` and any `CHAIN_URL` it was given.
+
+## When do the two checking limits lift? (2026-12-13)
+
+Two of the limits above decide whether logit checks can convict anyone: a model only one operator runs, and a miner doing more than a third of a model's work. **More operators joining lifts the first. The second lifts only once the work on a model is spread out, and the frontier box is the miner it protects at launch.**
+
+How the panel is chosen today (`spot_panel` in [chain/committee.py](../chain/committee.py)):
+
+- **Model panel:** when at least `SPOT_MODEL_PANEL_MIN` (3) addresses in the validator pool, other than the accused and whoever brought the check, have recent work on the same `model_id`, they are the panel, each counting for its work on that model. A conviction needs "mismatch" from at least 3 of them, together holding two thirds of **all** recent work on that model, the accused's included.
+- **General panel** otherwise: drawn from the whole pool. Two thirds of the seats must say "mismatch", and members without the model abstain. So a conviction needs most of a randomly drawn panel to hold the model, which rarely happens while few operators run it.
+
+So, per model:
+
+| Condition | What it takes | Lifted by more operators? |
+|---|---|---|
+| **Somebody else can recompute** | At least 3 other pool addresses (recent work, plus a deposit once `VALIDATOR_BOND_FROM_HEIGHT` is set) with recent work on that model | **Yes,** once 3 outside operators mine that model and join the pool |
+| **The accused can be outvoted** | The accused does no more than a third of that model's recent work (the 30-day window), so the others can reach two thirds | **Only if the work spreads.** Three small outside miners next to a frontier doing 90% of the 8B's work can check each other, not the frontier |
+
+At launch the frontier will do most of the 8B's work and all of the 120B's, so **logit checks can't convict the frontier** on either model. Selection, the on-chain reveal, the sampling-rule check and the held pay still apply to it, as to any miner.
+
+### Provisions
+
+1. **Report each model's checkability on the chain API.** A read-only endpoint (or fields on `/work/pool`) per `model_id`: the number of eligible holders besides the top miner, the largest single share of recent work, and two flags, *checkable* (3 or more other holders) and *top miner convictable* (largest share at most one third). Nothing new in consensus; it's the same arithmetic `spot_panel` already does. Show it on the explorer.
+2. **Publish the frontier's checkability, whatever it says.** Before mainnet, and on haruhi.io while it's true: "logit checks can't yet convict the frontier on the 8B or the 120B; here is the live figure". This belongs next to the "founder box does most of the judging" statement.
+3. **Let anyone check the frontier's work, even without a conviction.** Reveals are already public on chain, but the prompt isn't (only its hash), and recomputing needs the prompt. The job generator's prompts are ours, so nothing stops us publishing them: for each job-generator job that the chain selects for a spot check, publish its prompt once the reveal is on chain. Anyone holding the model file can then replay the revealed positions with a small script (to write: `scripts/replay_reveal.py`, reusing the validator's recompute path) and say so in public if the frontier's logits don't match. It's a reputational check, not a slash, but it covers exactly the miner that conviction can't reach.
+4. **Spread the work on purpose.** A gateway-side routing rule, not consensus: on a model where one address holds more than a third of recent work, prefer other live miners for that model's jobs. The frontier's gateway applies it to the frontier first. That moves the 8B toward "convictable" as soon as outside 8B miners exist.
+5. **Recruit for the models that have nobody else.** The 120B needs 72 GB of RAM (`min_ram_gb` in the registry), so few people can run it. Until 3 outside operators run it, the 120B stays labelled "checkable: no" in the model list, and spot checks on it mean reveal-or-be-slashed only.
+6. **Don't lower the one-third rule to make the numbers look better.** It is what stops a group with modest work from framing an honest miner. The fix is more operators and spread work, not a weaker threshold.
+
+## The design note (2026-11-17)
+
+## Problem
+
+A miner can return fluent text from a smaller or different model, or from a cached answer. A validator panel reading the text cannot tell. Two things must hold:
+
+1. **Model honesty:** the answer came from the model the job asked for.
+2. **Output honesty:** the answer is what that model produces for that prompt, not junk that happens to read well.
+
+Recomputing the whole answer on every job costs as much as the job itself, so we spot-check a sample instead.
+
+## What blocks exact recomputation today
+
+Three things in the current code stop a validator from reproducing an answer:
+
+- **No seed in the job.** `proto/schemas.py` has `temperature` (default 0.7) but no seed. `miner/batch_engine.py` picks `random.getrandbits(32)` when no seed is given, so two runs of the same job differ. The seed is not in the job commitment (`pouw.md`), so the miner could pick any seed after the fact.
+- **Temperature 0 is a separate code path.** `batch_engine.py` takes a greedy path when `temperature <= 0`. A job at 0.7 gets sampling. Any audit has to choose one path and pin it.
+- **Batching.** The engine batches requests. Batch size and order can change floating-point reductions, so one prompt can give different tokens depending on its neighbours. A verifier running the prompt alone may not match.
+
+Stronger verification (ZK proofs) is out of reach on CPUs for an 8B model in this timeframe. Gensyn's Verde approach (refereed bisection) needs bitwise-identical kernels across machines, which we cannot guarantee on mixed CPUs. So we use the two cheaper tiers below.
+
+## Design
+
+### Job change: commit to a seed
+
+- Add `seed` (int, default drawn by the **gateway**, not the miner) to the job ticket.
+- Put it in the job commitment: `SHA256(canonical_json({job_id, model_id, prompt, temperature, max_tokens, seed}))`.
+- The miner must use that seed. The batch engine should take it from the job, never draw its own.
+
+Effect: the miner cannot pick a seed after seeing the output.
+
+### Job change: per-position randomness
+
+- The randomness for output token `i` is `hash(seed, i)`, not the next draw from a running generator.
+- Today's sampler (`llama_sampler_init_dist(req.seed)` in `miner/batch_engine.py`) carries state from token to token, so checking token `i` would mean replaying every token before it. This needs a custom sampling step in the engine.
+
+Effect: given the logits at one position and the committed seed, anyone can confirm the token the miner emitted is the token those logits dictate. Without this, a miner could run the real model but choose its own tokens.
+
+### Tier 1: commit, challenge, compare (sampled jobs, cheap)
+
+Used for any job, including sampled ones at temperature 0.7. The structure follows Ambient's proof of logits (commit to per-token logits, check one random position), with one change: we compare revealed numbers within a tolerance instead of comparing hashes. Hash equality needs bit-identical floats, which mixed CPUs do not give. Rounding before hashing still fails at rounding boundaries.
+
+**1. Commit.** While generating, the miner records one leaf per output token: `{position, top-k token ids, top-k logits, emitted token}` (k ≈ 20). It builds a Merkle tree over the leaves. The root, `logit_root`, goes into the miner result and into the work root, so it is fixed when the work is submitted.
+
+**2. Challenge.** The checked job and the checked position are drawn from a block hash **later** than the block that holds the work:
+
+`position = hash(block_hash(h + CHALLENGE_DELAY), job_id) mod tokens_generated`
+
+Neither the miner nor the gateway knows the position when the root is committed. Every full node can recompute the draw.
+
+**3. Reveal.** The miner returns the leaf at that position with its Merkle proof. No answer by the deadline counts as a mismatch. Miners therefore keep the leaves for each job until its challenge window closes.
+
+**4. Recompute.** A validator feeds the prompt plus the output up to that position into the same model, runs one step, and gets its own logits.
+
+**5. Compare.** Three checks:
+
+- The Merkle proof opens to the committed `logit_root`.
+- The revealed logits match the validator's within a tolerance. Following DiFR ([arXiv 2511.20621](https://arxiv.org/html/2511.20621)), compare post-Gumbel logit differences, which are unchanged by temperature rescaling. The tolerance is set from testnet data, not guessed.
+- The emitted token is the one the revealed logits and `hash(seed, position)` dictate.
+
+Output: `match`, `mismatch`, or `inconclusive` (the top tokens are too close to call at that position). Inconclusive draws another position; it does not slash.
+
+**What this buys.** A miner that fakes a fraction `f` of its tokens is caught with probability `f` per check. To be safe on every check it has to run the real model for every token.
+
+**What it does not buy.** The validator cannot reuse the miner's cached state, so it processes the whole prefix before the checked position. On a CPU that is a real fraction of the job's cost, not "one token". This is why Tier 1 runs on a sample of jobs.
+
+### Tier 2: exact replay on pinned configs (sampled, rarer, decisive)
+
+- Only for jobs whose `temperature == 0` and whose build and batch size are on an approved list (one llama.cpp build, one quantization, batch size 1). The gateway sets those fields; the miner cannot.
+- A validator replays the job on that exact configuration and compares tokens. Exact match or mismatch; no tolerance.
+- A mismatch is a finding only after the replay is confirmed on a second machine (guards against our own nondeterminism).
+
+Tier 2 is what makes slashing defensible. Tier 1 flags, Tier 2 convicts.
+
+### Sampling rate and penalties
+
+- Tier 1: a random fraction of jobs (start at 5%, set from testnet). The miner cannot tell which jobs are checked, because the choice comes from a later block hash.
+- Tier 2: a much smaller fraction of pinned-config jobs, plus any Tier 1 mismatch.
+- Penalties follow [validators.md](validators.md): a convicted miner loses its capacity bond (4.10) and work weight; a validator that approved a convicted answer loses part of its deposit.
+- **Bond size.** With check rate `p` and faked fraction `f`, a cheat is caught with probability `p × f` per job. The bond has to exceed what cheating earns over the `1 / (p × f)` jobs it expects to get away with. Set `p` and the bond together.
+- **Panel.** Only validators that hold the job's model can run the check, so the panel draw for a Tier 1 check filters the pool by `model_id`.
+
+## Cost
+
+- Tier 1, miner side: storing top-k logits per token and one Merkle tree per job. Small.
+- Tier 1, validator side: one pass over the prompt plus the output before the checked position, on average the prompt plus half the output. Cheaper than generating, because prompt processing is faster per token, but measure it on the 8B box before fixing the sample rate.
+- Tier 2 is a full replay of the job. Keep it rare.
+
+## Open questions
+
+1. **Tolerance.** Measure logit drift across the CPUs we expect to see (batch size 1, two thread counts, two SIMD paths). The threshold comes from those numbers.
+2. **Greedy vs sampled.** Do we require temperature 0 for any job that is paid at a higher tier? Simpler audits, less user choice.
+3. **Batching.** Either run audited configs at batch 1, or prove the batched run is stable. Measure first.
+4. **Challenge delay and retention.** How many blocks is `CHALLENGE_DELAY`, and how long must miners keep logit leaves? Longer is safer against a miner who can influence the next block; shorter means less storage and faster final pay.
+5. **Pay timing.** Is a job's reward spendable before its challenge window closes, or held until then?
+6. **Usefulness.** Spot checks prove the answer is real, not that anyone paid for it. The burn floor (`pouw.md`) covers demand; this note does not change that.
+
+## Not in scope
+
+- ZK or succinct proofs of inference.
+- Bitwise determinism across heterogeneous CPUs (Gensyn's RepOps-style kernel control).
+- Judging answer quality. That stays with the validator panel.
+
+## Next steps
+
+1. Add `seed` to the job schema and commitment; make the batch engine take it from the job. Add `logit_root` to the miner result and the work root. (Both change consensus-visible data, so do them before any testnet block relies on the old format.)
+2. Replace the stateful sampler with per-position randomness, `hash(seed, i)`.
+3. Write a determinism test: same job, same build, batch 1 and batch N, two CPUs. Record the logit drift.
+4. Build Tier 1 in the frontier box first, against the 8B Q4 model: leaf recording, Merkle root, challenge draw, reveal, compare.
+5. Set the tolerance, sampling rate, and bond from step 3 and testnet data.
+
+## References
+
+- DiFR: [arXiv 2511.20621](https://arxiv.org/html/2511.20621)
+- LLM-42 (deterministic decoding): [arXiv 2601.17768](https://arxiv.org/html/2601.17768v1)
+- Verde (refereed delegation): [arXiv 2502.19405](https://arxiv.org/html/2502.19405v1)
+- Ambient's proof of logits: [litepaper PDF](https://ambient.xyz/Ambient_Litepaper_V1.pdf). The miner commits to a hash of per-token logit hashes; a validator re-runs one random position and compares hashes. It says hardware differences are handled by "hardware agnostic representations of the logits" but does not say how, and it assumes one model network-wide.

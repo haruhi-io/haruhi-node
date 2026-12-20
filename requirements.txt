@@ -1,0 +1,14 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+pydantic>=2.9.0
+httpx>=0.27.0
+pyzmq>=26.2.0
+requests>=2.32.0
+numpy>=1.26.0
+python-multipart>=0.0.12
+aiosqlite>=0.20.0
+cryptography>=51.0.0
+# Keys, addresses, seed phrases, wallet files and transfers: the public
+# haruhi-io/haruhi-wallet release, pinned by hash. To change that code, change
+# it there, release, then update this line here and in deploy/miner-repo/.
+haruhi-wallet @ https://github.com/haruhi-io/haruhi-wallet/releases/download/v0.6.0/haruhi_wallet-0.6.0-py3-none-any.whl#sha256=d862df15f5f05aa0c8cee09ccb9c00412ff566336a438ea7e6009a9899899506

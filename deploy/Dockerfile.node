@@ -1,0 +1,20 @@
+# Haruhi network services: chain node, validators, gateway (one image, the
+# compose file picks the command). No llama.cpp: the VPS never runs models.
+FROM python:3.12-slim-bookworm
+WORKDIR /app
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+COPY proto ./proto
+COPY ledger ./ledger
+COPY miner ./miner
+COPY validator ./validator
+COPY gateway ./gateway
+COPY chain ./chain
+COPY wallet ./wallet
+COPY shard ./shard
+COPY config ./config
+RUN useradd --create-home --uid 1000 haruhi && mkdir -p /data && chown haruhi /data
+USER haruhi
+ENV PYTHONPATH=/app PYTHONUNBUFFERED=1 HOST=0.0.0.0
+VOLUME ["/data"]
+CMD ["python", "-m", "gateway.app"]

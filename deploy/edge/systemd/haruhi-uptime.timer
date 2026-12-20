@@ -1,0 +1,10 @@
+[Unit]
+Description=Every minute: outside uptime check of the public gateway
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

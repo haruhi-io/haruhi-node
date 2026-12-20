@@ -1,0 +1,350 @@
+"""Testnet job generator."""
+
+from __future__ import annotations
+
+import os
+import random
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from fastapi.testclient import TestClient
+
+import gateway.app as gateway_app
+from chain import node as chain_node
+from gateway.jobgen import (ATOMS_PER_COIN, CANARIES, FIXED, FUNDING_LABEL, Config, JobGenerator,
+                            make_prompt, plan_models, round_cost_atoms)
+from wallet.refill import one_job_atoms
+from haruhi_wallet.tx import build_signed_transfer
+
+from test_block_rate import tip_time, work
+from test_gateway import GatewayEnv
+from test_selfpay import INTERVAL, InProcessChain
+
+REGISTRY = Path(__file__).resolve().parents[1] / "config" / "model_registry.json"
+
+
+def model(mid: str, nodes: int, available: bool = True) -> dict:
+    return {"id": mid, "pouw": {"available": available, "nodes": nodes}}
+
+
+RIGHT = {
+    "What is the capital of France? Answer in one word.": "Paris.",
+    "Name three primary colors.": "Red, yellow and blue.",
+    "Translate 'good morning' into Spanish, French and Japanese.":
+        "Spanish: Buenos días. French: Bonjour. Japanese: おはようございます",
+    "What is 17 times 23? Show the steps briefly.": "17 × 20 = 340, 17 × 3 = 51, so 391.",
+    "Summarize the water cycle in two sentences.":
+        "Water evaporates and condenses into clouds. It falls as precipitation and flows back to the sea.",
+    "What is 12 plus 30? Answer with the number only.": "42",
+    "Spell the word 'stone' backwards.": "e-n-o-t-s",
+    "How many legs does a spider have? Answer with a number.": "8",
+}
+WRONG = {
+    "What is the capital of France? Answer in one word.": "Lyon.",
+    "Name three primary colors.": "Purple.",
+    "Translate 'good morning' into Spanish, French and Japanese.": "Hola, salut, konnichiwa.",
+    "What is 17 times 23? Show the steps briefly.": "17 × 23 = 401",
+    "Summarize the water cycle in two sentences.": "Water is wet. It is blue.",
+    "What is 12 plus 30? Answer with the number only.": "420",
+    "Spell the word 'stone' backwards.": "stone",
+    "How many legs does a spider have? Answer with a number.": "6",
+}
+
+
+class CanaryTests(unittest.TestCase):
+    def test_every_canary_is_a_job_prompt_with_both_samples(self) -> None:
+        self.assertTrue(set(CANARIES) <= set(FIXED))
+        self.assertEqual(set(CANARIES), set(RIGHT))
+        self.assertEqual(set(CANARIES), set(WRONG))
+
+    def test_checks_accept_right_and_reject_wrong(self) -> None:
+        for prompt, check in CANARIES.items():
+            with self.subTest(prompt=prompt):
+                self.assertTrue(check(RIGHT[prompt]), RIGHT[prompt])
+                self.assertFalse(check(WRONG[prompt]), WRONG[prompt])
+
+
+class RoundCostTests(unittest.TestCase):
+    def test_cost_follows_each_models_minimum_price(self) -> None:
+        models = [{"id": "small", "pouw": {"min_price_atoms_per_1k_tokens": 100_000_000}},
+                  {"id": "big", "pouw": {"min_price_atoms_per_1k_tokens": 1_100_000_000}}]
+        # 96 tokens: small 9,600,001 + big 105,600,001 atoms, plus 50% margin.
+        self.assertEqual(round_cost_atoms(models, ["small", "big"], 96),
+                         (9_600_001 + 105_600_001) * 3 // 2)
+
+    def test_unpriced_models_still_get_a_small_budget(self) -> None:
+        self.assertEqual(round_cost_atoms([model("m", 1)], ["m", "m"], 96), 2 * ATOMS_PER_COIN // 10)
+
+    def test_one_job_budget_matches_the_refill_script(self) -> None:
+        # Refill decides "can the generator pay?" with the same number.
+        price = 100_000_000
+        models = [{"id": "small", "pouw": {"min_price_atoms_per_1k_tokens": price}}]
+        self.assertEqual(one_job_atoms(price, 96), round_cost_atoms(models, ["small"], 96))
+
+
+class PlanTests(unittest.TestCase):
+    def test_weights_models_by_node_count(self) -> None:
+        plan = plan_models([model("big", 1), model("small", 3)], 8)
+        self.assertEqual(plan.count("small"), 6)
+        self.assertEqual(plan.count("big"), 2)
+
+    def test_skips_unserved_models_and_auto(self) -> None:
+        plan = plan_models(
+            [model("pouw-auto", 0), model("idle", 0, available=False), model("live", 2)], 3
+        )
+        self.assertEqual(plan, ["live"] * 3)
+
+    def test_skips_uncatalogued_models(self) -> None:
+        ft = model("sha256:" + "ab" * 32, 5)
+        ft["pouw"]["catalogued"] = False
+        self.assertEqual(plan_models([ft, model("live", 1)], 2), ["live", "live"])
+        self.assertEqual(plan_models([ft], 2, only=ft["id"]), [])
+
+    def test_pinned_model_only_when_live(self) -> None:
+        models = [model("a", 1), model("b", 1)]
+        self.assertEqual(plan_models(models, 2, only="b"), ["b", "b"])
+        self.assertEqual(plan_models(models, 2, only="gone"), [])
+
+    def test_nothing_live_means_no_jobs(self) -> None:
+        self.assertEqual(plan_models([model("a", 0, available=False)], 5), [])
+        self.assertEqual(plan_models([model("a", 1)], 0), [])
+
+    def test_prompts_vary(self) -> None:
+        rng = random.Random(1)
+        self.assertGreater(len({make_prompt(rng) for _ in range(50)}), 20)
+
+
+class PayerAssignmentTests(unittest.TestCase):
+    """An account that can't afford its job runs the cheapest one instead of
+    sitting idle: if every account waited for a top-up, no job would make the
+    block that confirms it."""
+
+    def test_short_account_gets_the_cheapest_job(self) -> None:
+        price = {"big": 100 * ATOMS_PER_COIN, "small": ATOMS_PER_COIN}  # per 1k tokens
+        models = [{"id": mid, "pouw": {"available": True, "nodes": 1, "min_price_atoms_per_1k_tokens": p}}
+                  for mid, p in price.items()]
+        gen = JobGenerator(Config(gateway_url="http://gw", max_tokens=1000, max_coins=1000),
+                           client=mock.Mock(), rng=random.Random(1), chain=mock.Mock(), store=mock.Mock())
+        gen.chain.in_bootstrap.return_value = False
+        gen.live_miners = lambda: 2
+        gen.models = lambda: models
+        big, small = round_cost_atoms(models, ["big"], 1000), round_cost_atoms(models, ["small"], 1000)
+        seen = {}
+        def ready(count, per_job, min_atoms):
+            seen.update(per_job=per_job, min_atoms=min_atoms)
+            return {"jobgen-1": big, "jobgen-2": big - 1}   # the second can't afford "big"
+        gen.ready_payers = ready
+        sent = []
+        gen.send_job = lambda mid, payer: sent.append((mid, payer)) or ("ok", "m", None)
+        res = gen.run_round()
+        self.assertEqual(seen, {"per_job": big, "min_atoms": small})
+        self.assertEqual(res.ok, 2)
+        self.assertEqual(dict((p, m) for m, p in sent)["jobgen-2"], "small")  # it can't afford "big"
+
+    def test_one_funded_account_still_spreads_jobs_over_models(self) -> None:
+        models = [{"id": mid, "pouw": {"available": True, "nodes": 1, "min_price_atoms_per_1k_tokens": 1000}}
+                  for mid in ("a-model", "b-model", "c-model")]
+        gen = JobGenerator(Config(gateway_url="http://gw", max_tokens=100, max_coins=1000),
+                           client=mock.Mock(), rng=random.Random(3), chain=mock.Mock(), store=mock.Mock())
+        gen.chain.in_bootstrap.return_value = False
+        gen.live_miners = lambda: 3
+        gen.models = lambda: models
+        gen.ready_payers = lambda count, per_job, min_atoms: {"jobgen-1": 10**12}
+        sent = []
+        gen.send_job = lambda mid, payer: sent.append(mid) or ("ok", "m", None)
+        for _ in range(30):
+            gen.run_round()
+        self.assertEqual(set(sent), {"a-model", "b-model", "c-model"})  # not "a-model" every round
+
+
+class FundingPaysTests(unittest.TestCase):
+    """No paying account can afford a job, but the funding account can. It pays
+    one itself. A top-up is not spendable until the next block, and without a
+    paid job that block never comes."""
+
+    def generator(self, funding_atoms: int):
+        import tempfile
+        from haruhi_wallet.store import WalletStore
+        from haruhi_wallet.tx import TransferTx
+
+        class Chain:
+            def __init__(self) -> None:
+                self.bal: dict[str, tuple[int, int]] = {}
+                self.sent: list[TransferTx] = []
+
+            def burn_rules(self) -> tuple[int, int]:
+                return (1, 1000)
+
+            def account(self, address: str) -> tuple[int, int]:
+                return self.bal.get(address, (0, 0))
+
+            def send(self, tx: TransferTx) -> None:
+                have, nonce = self.account(tx.from_address)
+                self.bal[tx.from_address] = (have - tx.atoms - tx.fee_atoms, nonce + 1)
+                self.sent.append(tx)
+
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        store = WalletStore(Path(tmp.name) / "w.json")
+        chain = Chain()
+        gen = JobGenerator(Config(gateway_url="http://gw"), client=mock.Mock(),
+                           chain=chain, store=store)
+        chain.bal[gen.funding_address] = (funding_atoms, 0)
+        self.chain = chain
+        self.gen = gen
+        return gen
+
+    def test_funding_account_pays_and_the_top_up_leaves_the_job_cost(self) -> None:
+        gen = self.generator(5_000_000)
+        ready = gen.ready_payers(2, per_job_atoms=100_000, min_atoms=100_000)
+        self.assertEqual(set(ready), {"jobgen"})
+        self.assertGreaterEqual(ready["jobgen"], 100_000)
+        self.assertEqual(len(self.chain.sent), 2)  # both paying accounts topped up
+        self.assertGreaterEqual(self.chain.account(gen.funding_address)[0], 100_000)
+
+    def test_funding_account_pays_when_a_top_up_would_spend_the_job(self) -> None:
+        gen = self.generator(100_000)  # exactly one cheapest job, fee on top of that
+        ready = gen.ready_payers(1, per_job_atoms=100_000, min_atoms=100_000)
+        self.assertEqual(ready, {"jobgen": 100_000})
+        self.assertEqual(self.chain.sent, [])  # topping up would leave nothing to pay with
+
+    def test_a_funded_payer_is_not_joined_by_the_funding_account(self) -> None:
+        gen = self.generator(5_000_000)
+        payer = gen._ensure_account("jobgen-1")
+        gen.chain.bal[payer] = (100_000, 0)
+        ready = gen.ready_payers(1, per_job_atoms=100_000, min_atoms=100_000)
+        self.assertEqual(set(ready), {"jobgen-1"})
+        self.assertEqual(self.chain.sent, [])
+
+    def test_nothing_funded_sends_no_payer(self) -> None:
+        gen = self.generator(0)
+        self.assertEqual(gen.ready_payers(1, per_job_atoms=100_000, min_atoms=100_000), {})
+
+
+class ConfigTests(unittest.TestCase):
+    def test_refuses_outside_testnet(self) -> None:
+        for network in ("mainnet", ""):
+            with mock.patch.dict(os.environ, {"NETWORK": network}):
+                with self.assertRaises(SystemExit):
+                    Config.from_env()
+
+    def test_testnet_defaults(self) -> None:
+        with mock.patch.dict(os.environ, {"NETWORK": "testnet"}):
+            cfg = Config.from_env()
+        self.assertEqual((cfg.interval_s, cfg.jobs_per_miner, cfg.max_jobs), (60.0, 1, 20))
+        self.assertEqual((cfg.chain_url, cfg.wallet_path, cfg.max_coins),
+                         ("http://chain:8332", "/data/wallet.json", 100.0))
+        self.assertFalse(hasattr(cfg, "api_key"))
+        self.assertFalse(cfg.log_answers)
+
+    def test_log_answers_switch(self) -> None:
+        with mock.patch.dict(os.environ, {"NETWORK": "testnet", "JOBGEN_LOG_ANSWERS": "1"}):
+            self.assertTrue(Config.from_env().log_answers)
+
+
+class RoundAgainstGatewayTests(GatewayEnv):
+    """Rounds against the real gateway app and an in-process chain: the
+    generator pays every job from its own wallet, like any user."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        cfg = Config(gateway_url="http://testserver", jobs_per_miner=2, max_tokens=16, max_coins=1)
+        self.gen = JobGenerator(cfg, client=TestClient(gateway_app.app), rng=random.Random(7),
+                                chain=InProcessChain(), store=self.store)
+
+    def seal(self) -> dict:
+        """Seal the next block. Blocks need work, so add a filler job, let in unpaid."""
+        old = chain_node.FEE_REQUIRED_FROM_HEIGHT
+        chain_node.FEE_REQUIRED_FROM_HEIGHT = 10**9
+        try:
+            chain_node.submit_work(work(self.miner, units=10))
+            block = chain_node.seal_block(now=tip_time() + INTERVAL)
+            self.assertIsNotNone(block)
+            return block
+        finally:
+            chain_node.FEE_REQUIRED_FROM_HEIGHT = old
+
+    def fund(self, atoms: int = 5 * ATOMS_PER_COIN) -> None:
+        """The refill: coins into the funding account, confirmed by a block."""
+        _, nonce = self.gen.chain.account(self.payer)
+        self.gen.chain.send(build_signed_transfer(
+            keypair=self.store.keypair("payer"), from_address=self.payer,
+            to_address=self.gen.funding_address, atoms=atoms, fee_atoms=1_000, nonce=nonce))
+        self.seal()
+
+    def test_unfunded_generator_sends_nothing(self) -> None:
+        res = self.gen.run_round()
+        self.assertEqual(res.sent, 0)
+
+    def test_bootstrap_jobs_need_no_funds(self) -> None:
+        chain_node.FEE_REQUIRED_FROM_HEIGHT = 10**9  # a new chain: nobody holds coins yet
+        res = self.gen.run_round()
+        self.assertEqual((res.sent, res.ok, res.failed), (2, 2, 0))
+        block = self.seal()
+        self.assertEqual(len(block["pouw"]["work"]), 3)  # two jobs and the filler, none paid
+        self.assertFalse([e for e in block["pouw"]["work"] if e.get("payment_txid")])
+
+    def test_tops_up_its_payers_then_lands_paid_jobs(self) -> None:
+        self.fund()
+        funded = chain_node._balances[self.gen.funding_address]
+        # Nobody can pay yet. The funding account pays one job; that block
+        # confirms the top-ups. Without it the top-ups would sit forever.
+        first = self.gen.run_round()
+        self.assertEqual((first.sent, first.ok, first.failed), (1, 1, 0))
+        block = self.seal()
+        self.assertEqual(len([e for e in block["pouw"]["work"] if e.get("payment_txid")]), 1)
+        payers = [self.store.get(label=f"{FUNDING_LABEL}-{i}").address for i in (1, 2)]
+        topped = {a: chain_node._balances[a] for a in payers}
+        self.assertTrue(all(v > 0 for v in topped.values()))
+        self.assertLess(chain_node._balances[self.gen.funding_address], funded)
+
+        res = self.gen.run_round()
+        self.assertEqual((res.sent, res.ok, res.failed), (2, 2, 0))
+        self.assertEqual(res.miners, {"miner-gw": 2})
+        block = self.seal()
+        # Each paying account paid its own job, straight to the miner.
+        paid = [e for e in block["pouw"]["work"] if e.get("payment_txid")]
+        self.assertEqual(len(paid), 2)
+        for a in payers:
+            self.assertLess(chain_node._balances[a], topped[a])
+
+    def test_wrong_canary_answers_are_counted_per_miner(self) -> None:
+        self.fund()
+        self.gen.run_round()
+        self.seal()
+        france = "What is the capital of France? Answer in one word."
+        with mock.patch("gateway.jobgen.make_prompt", return_value=france):
+            res = self.gen.run_round()
+        self.assertEqual(res.ok, 2)  # the jobs still count as done...
+        self.assertEqual(res.canaries_passed, 0)
+        self.assertEqual(res.canaries_failed, {"miner-gw": 2})  # ...but the mock never says Paris
+
+    def test_answers_are_logged_only_when_switched_on(self) -> None:
+        self.fund()
+        self.gen.run_round()
+        self.seal()
+        for on, expected in ((False, 0), (True, 2)):
+            self.gen.cfg.log_answers = on
+            with self.assertLogs("jobgen", level="INFO") as logs:
+                self.gen.run_round()
+            self.seal()
+            self.assertEqual(len([r for r in logs.output if "answer: miner-gw" in r]), expected)
+
+    def test_models_over_the_cap_are_skipped(self) -> None:
+        self.fund()
+        self.gen.cfg.max_coins = 1e-8  # one atom: every live model costs more
+        with self.assertLogs("jobgen", "INFO") as logs:
+            res = self.gen.run_round()
+        self.assertEqual((res.sent, res.failed), (0, 0))
+        self.assertTrue(any("skipping pouw-mock" in line for line in logs.output))
+
+    def test_no_miners_sends_nothing(self) -> None:
+        gateway_app.market.offers.clear()
+        gateway_app.market.pinned.clear()
+        res = self.gen.run_round()
+        self.assertEqual(res.sent, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

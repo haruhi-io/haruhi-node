@@ -1,0 +1,9 @@
+# Home Caddy with per-IP rate limiting: stock Caddy has no
+# rate_limit directive, so add mholt/caddy-ratelimit (by Caddy's author),
+# pinned to a commit. That module needs Caddy 2.10.
+FROM caddy:2.10.2-builder AS build
+RUN xcaddy build v2.10.2 \
+    --with github.com/mholt/caddy-ratelimit@5625512f24f6
+
+FROM caddy:2.10.2
+COPY --from=build /usr/bin/caddy /usr/bin/caddy

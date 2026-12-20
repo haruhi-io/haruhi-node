@@ -1,0 +1,434 @@
+"""Testnet job generator.
+
+Blocks only happen when there are requests, so on a quiet testnet an outside
+miner sits idle and earns nothing. This service sends a steady trickle of
+short prompts through the gateway: each round (one block interval by default)
+it sends about one job per live miner, so every miner lands work in every
+block. The gateway's matcher rotates equal offers, which spreads the jobs.
+
+It pays for its jobs like anyone else: from its own wallet, one self-pay job
+at a time per address (`/v1/jobs`). The gateway holds no coins and pays
+nobody. On a new chain, before FEE_REQUIRED_FROM_HEIGHT, jobs are free (the
+chain takes unpaid work while nobody holds coins), so it needs no funds then.
+The chain runs one job per paying address at a time, so the wallet
+has a funding account, `jobgen`, plus one paying account per job in a round
+(`jobgen-1`, `jobgen-2`, ...). Fund `jobgen` (deploy/home/refill-jobgen.sh
+moves the frontier miners' earnings there); the generator tops up the paying
+accounts from it. A top-up confirms only in the next block, and a block
+needs a paid job, so when no paying account can afford one the funding
+account pays that job itself.
+
+Testnet only: it refuses to start unless NETWORK=testnet.
+
+    python -m gateway.jobgen
+
+Env:
+    NETWORK              must be "testnet"
+    GATEWAY_URL          default http://gateway:8080
+    CHAIN_URL            default http://chain:8332
+    JOBGEN_WALLET        the generator's wallet file, default /data/wallet.json (made if missing)
+    JOBGEN_INTERVAL_S    seconds per round, default 60 (the chain's block interval)
+    JOBGEN_JOBS_PER_MINER  jobs per live miner per round, default 1
+    JOBGEN_MAX_JOBS      cap on jobs per round, default 20
+    JOBGEN_MAX_TOKENS    output tokens per job, default 96
+    JOBGEN_MODEL         send only this model; default: every live model, by node count
+    JOBGEN_MAX_COINS     the most one job may cost, default 100
+    JOBGEN_TIMEOUT_S     give up on one job after this long, default 120. A miner
+                         that dies mid-job leaves the gateway waiting much longer
+                         (PULL_RESULT_TIMEOUT_S); this keeps the rounds going.
+    JOBGEN_ACCEPT_TERMS  the gateway's TERMS_VERSION, sent as `accept_terms`; needed
+                         once the gateway requires terms (default empty: none sent)
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import random
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+import httpx
+
+from gateway.chain_client import ChainClient, ChainSubmitError
+from wallet.selfpay import GatewayError, SelfPayRefused, pay_and_run
+from haruhi_wallet.store import WalletStore
+from haruhi_wallet.tx import build_signed_transfer
+
+ATOMS_PER_COIN = 100_000_000
+FUNDING_LABEL = "jobgen"
+# A paying account is topped up to this many rounds' worth of its jobs, so
+# a top-up (which confirms a block later) isn't needed every round.
+TOPUP_ROUNDS = 10
+
+log = logging.getLogger("jobgen")
+
+SUBJECTS = [
+    "a lighthouse keeper", "a lost umbrella", "the first snow of winter", "a tiny robot",
+    "a night train", "an old library", "a cat who hates Mondays", "a desert oasis",
+    "a city on the moon", "a forgotten song", "a paper boat", "a thunderstorm",
+    "a quiet bakery at dawn", "a migrating bird", "a broken clock", "a summer festival",
+    "a deep-sea diver", "a mountain village", "a chess game in the park", "a garden in spring",
+]
+
+TEMPLATES = [
+    "Write a two-sentence story about {s}.",
+    "Describe {s} in three short lines.",
+    "Write a haiku about {s}.",
+    "Give three creative names for a cafe inspired by {s}.",
+    "Explain to a child, in two sentences, what makes {s} interesting.",
+    "Write a one-line slogan featuring {s}.",
+    "List three adjectives that fit {s}, then use one in a sentence.",
+]
+
+FIXED = [
+    "What is the capital of France? Answer in one word.",
+    "Name three primary colors.",
+    "Translate 'good morning' into Spanish, French and Japanese.",
+    "What is 17 times 23? Show the steps briefly.",
+    "Give one tip for staying focused while studying.",
+    "Summarize the water cycle in two sentences.",
+    "What does a CPU do? One sentence.",
+    "Suggest a name for a friendly houseplant.",
+    "Why is the sky blue? Answer in two sentences.",
+    "Write a polite one-line reminder to water the plants.",
+    "What is 12 plus 30? Answer with the number only.",
+    "Spell the word 'stone' backwards.",
+    "How many legs does a spider have? Answer with a number.",
+]
+
+
+def _has(*parts: str) -> Callable[[str], bool]:
+    return lambda a: all(re.search(p, a, re.IGNORECASE) for p in parts)
+
+
+# Canary jobs: prompts with a known right answer and a lenient check, so a
+# miner serving a weaker model than it claims, or fluent nonsense, shows up
+# as failed canaries (junk check, model honesty). Validators
+# only judge whether an answer looks like filler; these judge if it's right.
+CANARIES: dict[str, Callable[[str], bool]] = {
+    "What is the capital of France? Answer in one word.": _has(r"paris"),
+    "Name three primary colors.":
+        lambda a: sum(bool(re.search(c, a, re.IGNORECASE)) for c in ("red", "blue", "yellow", "green")) >= 2,
+    "Translate 'good morning' into Spanish, French and Japanese.":
+        _has(r"buen[oa]s? d[ií]as", r"bonjour", r"おはよう|ohayo"),
+    "What is 17 times 23? Show the steps briefly.": _has(r"391"),
+    "Summarize the water cycle in two sentences.": _has(r"evapor", r"condens|precipit|rain"),
+    "What is 12 plus 30? Answer with the number only.": _has(r"\b42\b"),
+    "Spell the word 'stone' backwards.": _has(r"e\W*n\W*o\W*t\W*s"),
+    "How many legs does a spider have? Answer with a number.": _has(r"\b8\b|eight"),
+}
+
+
+def make_prompt(rng: random.Random) -> str:
+    if rng.random() < 0.25:
+        return rng.choice(FIXED)
+    return rng.choice(TEMPLATES).format(s=rng.choice(SUBJECTS))
+
+
+def plan_models(models: list[dict[str, Any]], jobs: int, only: str = "") -> list[str]:
+    """Which model each job asks for: live catalogued models, weighted by how
+    many nodes serve them. Uncatalogued models (`catalogued: false`) are never
+    picked: the generator only spends on the default catalog."""
+    if jobs <= 0:
+        return []
+    live = {
+        m["id"]: int(m.get("pouw", {}).get("nodes") or 0)
+        for m in models
+        if m.get("pouw", {}).get("available") and m["id"] != "pouw-auto"
+        and m.get("pouw", {}).get("catalogued", True) is not False
+    }
+    live = {mid: n for mid, n in live.items() if n > 0}
+    if only:
+        return [only] * jobs if only in live else []
+    if not live:
+        return []
+    weighted = [mid for mid, n in sorted(live.items()) for _ in range(n)]
+    return [weighted[i % len(weighted)] for i in range(jobs)]
+
+
+def job_price_atoms(model: dict[str, Any], max_tokens: int) -> int:
+    """The least one job on `model` costs right now (its minimum price per 1k tokens)."""
+    return int((model.get("pouw") or {}).get("min_price_atoms_per_1k_tokens") or 0) * max_tokens // 1000
+
+
+def round_cost_atoms(models: list[dict[str, Any]], plan: list[str], max_tokens: int) -> int:
+    """What a round will cost: each job pays at least its model's minimum
+    price (the chain's adaptive burn floor times the model's weight), with a
+    50% margin for the floor moving between rounds."""
+    price_1k = {m["id"]: int((m.get("pouw") or {}).get("min_price_atoms_per_1k_tokens") or 0)
+                for m in models}
+    total = sum(price_1k.get(mid, 0) * max_tokens // 1000 + 1 for mid in plan)
+    return max(total * 3 // 2, len(plan) * ATOMS_PER_COIN // 10)
+
+
+@dataclass
+class Config:
+    gateway_url: str
+    chain_url: str = "http://chain:8332"
+    wallet_path: str = "/data/wallet.json"
+    interval_s: float = 60.0
+    jobs_per_miner: int = 1
+    max_jobs: int = 20
+    max_tokens: int = 96
+    model: str = ""
+    max_coins: float = 100.0
+    job_timeout_s: float = 120.0
+    accept_terms: str = ""
+    log_answers: bool = False
+
+    @classmethod
+    def from_env(cls) -> "Config":
+        network = os.getenv("NETWORK", "").strip().lower()
+        if network != "testnet":
+            raise SystemExit(f"jobgen runs on testnet only (NETWORK={network or 'unset'})")
+        return cls(
+            gateway_url=os.getenv("GATEWAY_URL", "http://gateway:8080").rstrip("/"),
+            chain_url=os.getenv("CHAIN_URL", "http://chain:8332").rstrip("/"),
+            wallet_path=os.getenv("JOBGEN_WALLET", "/data/wallet.json"),
+            interval_s=float(os.getenv("JOBGEN_INTERVAL_S", "60")),
+            jobs_per_miner=max(0, int(os.getenv("JOBGEN_JOBS_PER_MINER", "1"))),
+            max_jobs=max(0, int(os.getenv("JOBGEN_MAX_JOBS", "20"))),
+            max_tokens=max(1, int(os.getenv("JOBGEN_MAX_TOKENS", "96"))),
+            model=os.getenv("JOBGEN_MODEL", "").strip(),
+            max_coins=float(os.getenv("JOBGEN_MAX_COINS", "100")),
+            job_timeout_s=float(os.getenv("JOBGEN_TIMEOUT_S", "120")),
+            accept_terms=os.getenv("JOBGEN_ACCEPT_TERMS", "").strip(),
+            log_answers=os.getenv("JOBGEN_LOG_ANSWERS", "").strip().lower() in ("1", "true", "yes"),
+        )
+
+
+@dataclass
+class RoundResult:
+    sent: int = 0
+    ok: int = 0
+    busy: int = 0
+    failed: int = 0
+    miners: dict[str, int] = field(default_factory=dict)
+    canaries_passed: int = 0
+    canaries_failed: dict[str, int] = field(default_factory=dict)  # miner -> wrong answers
+
+
+class JobGenerator:
+    def __init__(self, cfg: Config, client: httpx.Client | None = None,
+                 rng: random.Random | None = None, chain: ChainClient | None = None,
+                 store: WalletStore | None = None) -> None:
+        self.cfg = cfg
+        self.client = client or httpx.Client(base_url=cfg.gateway_url, timeout=300.0)
+        self.rng = rng or random.Random()
+        self.chain = chain or ChainClient(cfg.chain_url)
+        self.store = store or WalletStore(cfg.wallet_path)
+        self._ensure_account(FUNDING_LABEL)
+
+    # ------------------------------------------------------------ wallet
+
+    def _ensure_account(self, label: str) -> str:
+        try:
+            return self.store.get(label=label).address
+        except KeyError:
+            acct = self.store.create(label)
+            if label == FUNDING_LABEL:
+                log.info("created funding account %s; send it coins to pay for jobs", acct.address)
+            return acct.address
+
+    @property
+    def funding_address(self) -> str:
+        return self.store.get(label=FUNDING_LABEL).address
+
+    def ready_payers(self, count: int, per_job_atoms: int, min_atoms: int) -> dict[str, int]:
+        """Paying accounts that can cover at least the cheapest job now
+        (`min_atoms`), with what each can spend. Accounts under `per_job_atoms`
+        (the dearest job, with margin) are topped up from the funding account
+        to TOPUP_ROUNDS of it; a top-up confirms with the next block. An
+        account that can already afford a cheap job keeps working meanwhile:
+        if every account waited for its top-up, no job would make the block
+        that confirms it.
+
+        When none of them can, the funding account pays one job itself and
+        the top-ups leave that job's cost untouched. The job is the block
+        that confirms the top-ups. Funding the funding account alone would
+        otherwise sit in the mempool forever."""
+        _, min_fee = self.chain.burn_rules()
+        target = per_job_atoms * TOPUP_ROUNDS
+        rows: list[tuple[str, str, int]] = []
+        ready: dict[str, int] = {}
+        for i in range(1, count + 1):
+            label = f"{FUNDING_LABEL}-{i}"
+            address = self._ensure_account(label)
+            spendable, _ = self.chain.account(address)
+            rows.append((label, address, spendable))
+            if spendable >= min_atoms:
+                ready[label] = spendable
+        # Keep enough confirmed coins on the funding account to pay one job
+        # when nobody else can. A top-up is not spendable until the next block.
+        reserve = 0
+        if not ready:
+            have, _ = self.chain.account(self.funding_address)
+            if have >= min_atoms:
+                reserve = min_atoms
+        broke = False
+        for label, address, spendable in rows:
+            if spendable >= per_job_atoms or broke:
+                continue
+            have, nonce = self.chain.account(self.funding_address)
+            amount = min(target - spendable, have - min_fee - reserve)
+            if amount < per_job_atoms:
+                # Short on purpose when `reserve` is set: those coins pay the
+                # job that confirms a later top-up. Warn only when nothing can pay.
+                if not reserve:
+                    log.warning("funding account %s holds %d atoms, too little to top up %s; fund it",
+                                self.funding_address, have, label)
+                broke = True
+                continue
+            tx = build_signed_transfer(keypair=self.store.keypair(FUNDING_LABEL),
+                                       from_address=self.funding_address, to_address=address,
+                                       atoms=amount, fee_atoms=min_fee, nonce=nonce)
+            try:
+                self.chain.send(tx)
+                log.info("topped up %s with %d atoms", label, amount)
+            except ChainSubmitError as exc:
+                log.warning("top-up of %s refused: %s", label, exc.detail)
+                broke = True
+        if reserve:
+            left, _ = self.chain.account(self.funding_address)
+            if left >= min_atoms:
+                ready[FUNDING_LABEL] = left
+                log.info("no paying account can afford a job; %s pays one so the top-up can confirm",
+                         FUNDING_LABEL)
+        return ready
+
+    # ------------------------------------------------------------ gateway
+
+    def live_miners(self) -> int:
+        r = self.client.get("/health", timeout=15.0)
+        r.raise_for_status()
+        return int(r.json().get("network", {}).get("miners") or 0)
+
+    def models(self) -> list[dict[str, Any]]:
+        r = self.client.get("/v1/models", timeout=30.0)
+        r.raise_for_status()
+        return list(r.json().get("data", []))
+
+    def send_job(self, model: str, payer: str) -> tuple[str, str, bool | None]:
+        """One self-pay job from account `payer`. Returns (outcome, miner_id,
+        canary); outcome is ok, busy or failed; canary is None (not a canary),
+        True (right) or False."""
+        prompt = make_prompt(self.rng)
+        acct = self.store.get(label=payer)
+        try:
+            body = pay_and_run(
+                self.cfg.gateway_url,
+                keypair=self.store.keypair(payer), address=acct.address,
+                messages=[{"role": "user", "content": prompt}],
+                max_atoms=int(self.cfg.max_coins * ATOMS_PER_COIN),
+                model=model, max_tokens=self.cfg.max_tokens, temperature=0.7,
+                client=self.client, accept_terms=self.cfg.accept_terms,
+            )
+        except GatewayError as exc:
+            if exc.status == 503:
+                return "busy", "", None
+            log.warning("job refused %s: %s", exc.status, str(exc.body)[:300])
+            return "failed", "", None
+        except (httpx.HTTPError, SelfPayRefused) as exc:
+            log.warning("job error: %s", exc)
+            return "failed", "", None
+        miner = str(body.get("pouw", {}).get("miner_id") or "")
+        answer = str(((body.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+        if self.cfg.log_answers:
+            # Junk check. Only our own generated prompts, never a user's.
+            log.info("answer: %s (%s) to %r: %r", miner, body.get("model"), prompt, answer[:800])
+        check = CANARIES.get(prompt)
+        if check is None:
+            return "ok", miner, None
+        right = bool(check(answer))
+        if not right:
+            log.warning("canary failed: %s (%s) answered %r to %r",
+                        miner, body.get("model"), answer[:160], prompt)
+        return "ok", miner, right
+
+    # -------------------------------------------------------------- rounds
+
+    def run_round(self) -> RoundResult:
+        res = RoundResult()
+        miners = self.live_miners()
+        jobs = min(miners * self.cfg.jobs_per_miner, self.cfg.max_jobs)
+        models = self.models()
+        cap = int(self.cfg.max_coins * ATOMS_PER_COIN)
+        dear = [m["id"] for m in models if (m.get("pouw") or {}).get("available")
+                and job_price_atoms(m, self.cfg.max_tokens) > cap]
+        if dear and not self.chain.in_bootstrap():
+            # Every job on these would be refused as over budget: leave them out.
+            log.info("skipping %s: a job costs more than JOBGEN_MAX_COINS (%g)", ", ".join(dear), self.cfg.max_coins)
+            models = [m for m in models if m["id"] not in dear]
+        plan = plan_models(models, jobs, self.cfg.model) if jobs else []
+        if not plan:
+            log.info("no live miners for %s; waiting", self.cfg.model or "any model")
+            return res
+        if self.chain.in_bootstrap():
+            # Before FEE_REQUIRED_FROM_HEIGHT jobs are free: nobody holds coins yet.
+            payers = [f"{FUNDING_LABEL}-{i}" for i in range(1, len(plan) + 1)]
+            for label in payers:
+                self._ensure_account(label)
+        else:
+            # Any paying account may get any job: fund each for the dearest one,
+            # and give an account that can't afford its job another it can.
+            cost = {mid: round_cost_atoms(models, [mid], self.cfg.max_tokens) for mid in set(plan)}
+            ready = self.ready_payers(len(plan), max(cost.values()), min(cost.values()))
+            payers = list(ready)
+            # Fewer funded accounts than jobs: shuffle first, or the same
+            # models (the plan is sorted) would get every job.
+            self.rng.shuffle(plan)
+            plan = [mid if cost[mid] <= ready[label]
+                    else self.rng.choice(sorted(m for m in cost if cost[m] <= ready[label]))
+                    for mid, label in zip(plan, payers)]
+        plan = plan[: len(payers)]
+        if not plan:
+            log.info("no paying account is funded yet; waiting")
+            return res
+        with ThreadPoolExecutor(max_workers=len(plan)) as pool:
+            outcomes = list(pool.map(self.send_job, plan, payers))
+        res.sent = len(plan)
+        for outcome, miner, canary in outcomes:
+            setattr(res, outcome, getattr(res, outcome) + 1)
+            if miner:
+                res.miners[miner] = res.miners.get(miner, 0) + 1
+            if canary is True:
+                res.canaries_passed += 1
+            elif canary is False:
+                res.canaries_failed[miner] = res.canaries_failed.get(miner, 0) + 1
+        log.info("round: %d live miners, sent %d, ok %d, busy %d, failed %d, by miner %s, "
+                 "canaries passed %d, failed %s",
+                 miners, res.sent, res.ok, res.busy, res.failed, res.miners,
+                 res.canaries_passed, res.canaries_failed or "none")
+        return res
+
+    def run_forever(self) -> None:
+        log.info("jobgen started: %s every %.0fs, %d job(s) per miner, cap %d, %d tokens, "
+                 "funding account %s",
+                 self.cfg.gateway_url, self.cfg.interval_s, self.cfg.jobs_per_miner,
+                 self.cfg.max_jobs, self.cfg.max_tokens, self.funding_address)
+        backoff = 0.0
+        while True:
+            started = time.monotonic()
+            try:
+                res = self.run_round()
+                backoff = 0.0 if res.failed < max(1, res.sent) else min(600.0, backoff * 2 or 60.0)
+            except httpx.HTTPError as exc:
+                backoff = min(600.0, backoff * 2 or 30.0)
+                log.warning("gateway or chain unreachable (%s); next try in %.0fs", exc, backoff)
+            wait = max(backoff, self.cfg.interval_s - (time.monotonic() - started))
+            time.sleep(wait)
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    # httpx logs every request URL at INFO; the round summary says enough.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    JobGenerator(Config.from_env()).run_forever()
+
+
+if __name__ == "__main__":
+    main()

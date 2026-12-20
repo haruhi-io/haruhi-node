@@ -1,0 +1,290 @@
+# Haruhi network on the frontier box at home, reachable only through the edge
+# VPS over WireGuard (deploy/edge). The public sees the VPS's IP, never yours.
+#
+#   sudo ./setup-wireguard.sh ...   # once, see docs/VPS.md
+#   cp .env.example .env            # keys
+#   docker compose up -d --build
+#
+# Only one port is published, and only on the WireGuard address (WG_IP):
+# the home Caddy, which enforces the public allowlist (../caddy/routes.caddy).
+# Nothing listens on your LAN or your router's public IP.
+name: haruhi
+
+# Only chain builds the image; the other services reuse its tag. If every
+# service carried `build:`, compose would build the same tag in parallel and
+# the first install would fail with "image already exists".
+x-node: &node
+  image: ${NODE_IMAGE:-haruhi-node:local}
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: "20m", max-file: "5" }
+
+services:
+  chain:
+    <<: *node
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.node
+    command: ["python", "-m", "chain.node"]
+    environment:
+      PORT: "8332"
+      NETWORK: ${NETWORK:-testnet}
+      POUW_MAGIC: ${POUW_MAGIC:?set POUW_MAGIC in .env}
+      PEER_ID: ${PEER_ID:-haruhi-seed-1}
+      CHAIN_DATA: /data/chain.jsonl.gz
+      ZMQ_BIND: tcp://0.0.0.0:28332
+      FEE_REQUIRED_FROM_HEIGHT: ${FEE_REQUIRED_FROM_HEIGHT:-200}
+      # Signed work: from this height every job needs the
+      # miner's signed receipt and signed votes from a chain-drawn committee.
+      # Off until set. Before setting it: bootstrap validators below hold keys,
+      # and BOOTSTRAP_VALIDATORS lists their addresses (docker compose logs validator1).
+      SIGNED_WORK_FROM_HEIGHT: ${SIGNED_WORK_FROM_HEIGHT:-1000000000000}
+      BOOTSTRAP_VALIDATORS: ${BOOTSTRAP_VALIDATORS:-}
+      # Validator deposits, pay and slashing (chain/committee.py). Off until
+      # set; validators should bond (`python -m wallet bond`) before it starts.
+      VALIDATOR_BOND_FROM_HEIGHT: ${VALIDATOR_BOND_FROM_HEIGHT:-1000000000000}
+      VALIDATOR_BOND_ATOMS: ${VALIDATOR_BOND_ATOMS:-10000000000}
+      # Spot checks (proto/trace.py): from this height every job commits to a
+      # logit trace. Needs signed work, and miners on a build that records
+      # traces. MINER_BOND_ATOMS > 0 makes mining need a deposit (default: none).
+      SPOT_CHECK_FROM_HEIGHT: ${SPOT_CHECK_FROM_HEIGHT:-1000000000000}
+      MINER_BOND_ATOMS: ${MINER_BOND_ATOMS:-0}
+      # Founder cap (chain/committee.py, docs/validators.md): from this height
+      # our addresses together (FOUNDER_ADDRESSES plus the bootstrap validators)
+      # hold at most FOUNDER_CAP_PERCENT of the committee draw weight. Off until set.
+      FOUNDER_ADDRESSES: ${FOUNDER_ADDRESSES:-}
+      FOUNDER_CAP_FROM_HEIGHT: ${FOUNDER_CAP_FROM_HEIGHT:-1000000000000}
+      FOUNDER_CAP_PERCENT: ${FOUNDER_CAP_PERCENT:-10}
+      # Wind-down: 1 refuses new hash-locks; claims and refunds still work.
+      HTLC_LOCKS_CLOSED: ${HTLC_LOCKS_CLOSED:-0}
+      # Sync safety: pinned blocks ("height:hash,..."), and a key for /sync and /connect.
+      CHECKPOINTS: ${CHECKPOINTS:-}
+      CHAIN_ADMIN_KEY: ${CHAIN_ADMIN_KEY:-}
+      # Adaptive burn floor: bootstrap work per block, and the
+      # height it starts at on a chain that predates it (0 = from genesis).
+      BURN_FLOOR_WORK_TARGET: ${BURN_FLOOR_WORK_TARGET:-1000}
+      BURN_FLOOR_ADAPTIVE_FROM_HEIGHT: ${BURN_FLOOR_ADAPTIVE_FROM_HEIGHT:-0}
+      RPC_PASSWORD: ${RPC_PASSWORD:?set RPC_PASSWORD in .env}
+    volumes: [chain-data:/data]
+
+  validator1: &validator
+    <<: *node
+    command: ["python", "-m", "validator.service"]
+    environment: { PORT: "8101", VALIDATOR_WALLET: /data/validator.json, HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}" }
+    volumes: [validator1-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
+  validator2:
+    <<: *validator
+    environment: { PORT: "8102", VALIDATOR_WALLET: /data/validator.json, HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}" }
+    volumes: [validator2-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
+  validator3:
+    <<: *validator
+    environment: { PORT: "8103", VALIDATOR_WALLET: /data/validator.json, HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}" }
+    volumes: [validator3-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
+
+  gateway:
+    <<: *node
+    command: ["python", "-m", "gateway.app"]
+    environment:
+      HARUHI_PASSPHRASE_FILE: ${HARUHI_PASSPHRASE_FILE:-}   # key passphrase (VPS.md "Encrypted keys")
+      PORT: "8080"
+      POUW_MAGIC: ${POUW_MAGIC}
+      CHAIN_URL: http://chain:8332
+      VALIDATOR_URLS: http://validator1:8101,http://validator2:8102,http://validator3:8103
+      LOCAL_MINER: "0"            # the miner below joins like any outside miner
+      DEFAULT_MODEL: ${DEFAULT_MODEL:-tinyllama-1.1b-q4}
+      LEDGER_PATH: /data/rewards.db
+      # No wallet and no API keys: every job is paid by whoever asks, from
+      # their own wallet. The admin key is for blocking abusive payers.
+      BLOCKLIST_PATH: /data/blocklist.db
+      # OFAC SDN address screening: refreshed daily, last good copy kept here.
+      SANCTIONS_PATH: /data/sdn_addresses.json
+      SANCTIONS_REFRESH_HOURS: ${SANCTIONS_REFRESH_HOURS:-24}
+      # Clickwrap terms: empty TERMS_VERSION asks for nothing (testnet). Set it
+      # before the first mainnet job; acceptances are logged in TERMS_LOG_PATH.
+      TERMS_VERSION: ${TERMS_VERSION:-}
+      # Wind-down: a public notice, and 1 to refuse new jobs.
+      GATEWAY_NOTICE: ${GATEWAY_NOTICE:-}
+      GATEWAY_CLOSED: ${GATEWAY_CLOSED:-0}
+      TERMS_LOG_PATH: /data/terms.db
+      GATEWAY_ADMIN_KEY: ${GATEWAY_ADMIN_KEY:?set GATEWAY_ADMIN_KEY in .env}
+      # Paid self-pay jobs wait for this many validators outside our own
+      # addresses in the chain's pool (0 = no check).
+      SELF_PAY_MIN_OUTSIDE_VALIDATORS: ${SELF_PAY_MIN_OUTSIDE_VALIDATORS:-0}
+      # Per-key limits per minute; the home Caddy limits per IP.
+      MINER_POLL_RATE_PER_MIN: ${MINER_POLL_RATE_PER_MIN:-240}
+      VALIDATOR_POLL_RATE_PER_MIN: ${VALIDATOR_POLL_RATE_PER_MIN:-120}
+    volumes: [gateway-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
+    depends_on: [chain, validator1, validator2, validator3]
+
+  # Your own miner, on the same box. It pulls from the gateway inside the
+  # compose network, so it never touches the internet path (no IP exposure).
+  miner:
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.miner
+    image: ${MINER_IMAGE:-haruhi-miner:local}
+    restart: unless-stopped
+    environment:
+      HARUHI_PASSPHRASE_FILE: ${HARUHI_PASSPHRASE_FILE:-}   # key passphrase (VPS.md "Encrypted keys")
+      GATEWAY_URL: http://gateway:8080
+      MINER_ADDRESS: ${MINER_ADDRESS:-}
+      MINER_AUTH: ${MINER_AUTH:-}   # only if MINER_ADDRESS's key is not in this miner's wallet
+      MODEL_ID: ${MODEL_ID:-tinyllama-1.1b-q4}
+      N_PARALLEL: ${N_PARALLEL:-4}
+      N_THREADS: ${N_THREADS:-}
+      PRICE_ATOMS_PER_1K: ${PRICE_ATOMS_PER_1K:-25000}
+      CHAIN_URL: http://chain:8332   # dashboard balance; the gateway has no /chain here
+      # Frontier card on this box's dashboard (empty when the frontier profile is off).
+      FRONTIER_TRACKER_URL: ${FRONTIER_TRACKER_URL:-}
+    # Dashboard on the box's loopback only (from your PC: ssh <box> -N -L 8765:127.0.0.1:8765).
+    ports: ["127.0.0.1:8765:8765"]
+    volumes: [miner-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
+    depends_on: [gateway]
+    profiles: ["miner"]   # on via COMPOSE_PROFILES=miner in .env
+
+  # The paid 8B (Qwen3-8B) as its own miner: its own node key,
+  # same payout address. 12 threads: on the 12-core P620, 24 gains ~5% alone
+  # and collapses when sharing the CPU, so keep this + `miner` under 24.
+  miner8b:
+    # Own build section: `docker compose build` skips services whose profile
+    # is off, so relying on `miner`'s would leave this on a stale image.
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.miner
+    image: ${MINER_IMAGE:-haruhi-miner:local}
+    restart: unless-stopped
+    environment:
+      HARUHI_PASSPHRASE_FILE: ${HARUHI_PASSPHRASE_FILE:-}   # key passphrase (VPS.md "Encrypted keys")
+      GATEWAY_URL: http://gateway:8080
+      MINER_ADDRESS: ${MINER8B_ADDRESS:-}   # set to the `miner` payout address
+      # That address's key lives in the `miner` wallet, so it must authorise this
+      # miner's node key: `python -m wallet authorize-miner --node-key <printed at start>`.
+      MINER_AUTH: ${MINER8B_AUTH:-}
+      MODEL_ID: pouw-cpu-8b
+      # Bench 2026-11-28 (scripts/bench_cpu.py, alone on the box): total
+      # generated tok/s 11.7 at 1 job, 19.5 at 4, 30.2 at 8. Prompt reading
+      # ~67 tok/s at 12 threads, slower at 24, so N_THREADS_BATCH stays 12.
+      N_PARALLEL: ${MINER8B_PARALLEL:-8}
+      N_THREADS: ${MINER8B_THREADS:-12}
+      N_THREADS_BATCH: ${MINER8B_THREADS_BATCH:-12}
+      N_CTX: "2048"
+      PRICE_ATOMS_PER_1K: ${MINER8B_PRICE:-100000}
+      CHAIN_URL: http://chain:8332
+      DASHBOARD_PORT: "8766"
+      # Frontier card (empty when the frontier profile is off).
+      FRONTIER_TRACKER_URL: ${FRONTIER_TRACKER_URL:-}
+    ports: ["127.0.0.1:8766:8766"]   # its dashboard
+    volumes: [miner8b-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
+    depends_on: [gateway]
+    profiles: ["miner8b"]
+
+  # gpt-oss-120b (mixture of experts, ~5B active of 117B): ~14 tok/s alone on
+  # the P620, ~70 GB RAM. 12 threads next to miner8b's 12: measured best split.
+  # Busy at the same time, each runs ~40% slower (shared memory bandwidth).
+  miner120b:
+    # Own build section: `docker compose build` skips services whose profile
+    # is off, so relying on `miner`'s would leave this on a stale image.
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.miner
+    image: ${MINER_IMAGE:-haruhi-miner:local}
+    restart: unless-stopped
+    environment:
+      HARUHI_PASSPHRASE_FILE: ${HARUHI_PASSPHRASE_FILE:-}   # key passphrase (VPS.md "Encrypted keys")
+      GATEWAY_URL: http://gateway:8080
+      MINER_ADDRESS: ${MINER8B_ADDRESS:-}   # same payout address as miner8b
+      MINER_AUTH: ${MINER120B_AUTH:-}   # as for miner8b, with this miner's node key
+      MODEL_ID: gpt-oss-120b
+      # Bench 2026-11-28, alone: generation 15.4 tok/s at 12 or 24 threads;
+      # prompt reading 41 tok/s at 12 threads, 60 at 24. Batching helps less
+      # than on the 8B (experts differ per job): 16.5 / 20.8 / 26.8 tok/s at
+      # 1 / 4 / 8 jobs. Kept at 4 so long jobs stay under client timeouts.
+      # 24 prompt threads are unmeasured with miner8b busy at the same time:
+      # if both slow down, set MINER120B_THREADS_BATCH=12.
+      N_PARALLEL: ${MINER120B_PARALLEL:-4}
+      N_THREADS: ${MINER120B_THREADS:-12}
+      N_THREADS_BATCH: ${MINER120B_THREADS_BATCH:-24}
+      N_CTX: "2048"
+      PRICE_ATOMS_PER_1K: ${MINER120B_PRICE:-1000000}
+      CHAIN_URL: http://chain:8332
+      DASHBOARD_PORT: "8767"
+    ports: ["127.0.0.1:8767:8767"]   # its dashboard
+    volumes: [miner120b-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
+    depends_on: [gateway]
+    profiles: ["miner120b"]
+
+  # Testnet job generator: a steady trickle of prompts so every
+  # live miner gets work in every block. Refuses to run unless NETWORK=testnet.
+  # It pays for its jobs from its own wallet, like any user; refill-jobgen.sh
+  # keeps its funding account topped up from the miner wallet.
+  jobgen:
+    <<: *node
+    command: ["python", "-m", "gateway.jobgen"]
+    environment:
+      HARUHI_PASSPHRASE_FILE: ${HARUHI_PASSPHRASE_FILE:-}   # key passphrase (VPS.md "Encrypted keys")
+      NETWORK: ${NETWORK:-testnet}
+      GATEWAY_URL: http://gateway:8080
+      CHAIN_URL: http://chain:8332
+      JOBGEN_WALLET: /data/wallet.json
+      JOBGEN_INTERVAL_S: ${JOBGEN_INTERVAL_S:-60}
+      JOBGEN_JOBS_PER_MINER: ${JOBGEN_JOBS_PER_MINER:-1}
+      JOBGEN_MAX_JOBS: ${JOBGEN_MAX_JOBS:-20}
+      JOBGEN_MAX_TOKENS: ${JOBGEN_MAX_TOKENS:-96}
+      JOBGEN_MODEL: ${JOBGEN_MODEL:-}
+      JOBGEN_ACCEPT_TERMS: ${TERMS_VERSION:-}   # our own generator accepts our terms
+      JOBGEN_TIMEOUT_S: ${JOBGEN_TIMEOUT_S:-120}
+      JOBGEN_MAX_COINS: ${JOBGEN_MAX_COINS:-100}
+      JOBGEN_LOG_ANSWERS: ${JOBGEN_LOG_ANSWERS:-}   # 1 = log every answer (junk check)
+    volumes: [jobgen-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
+    depends_on: [gateway]
+    profiles: ["jobgen"]  # on via COMPOSE_PROFILES=miner,jobgen in .env
+
+  # Frontier retirement tracker, always on so its
+  # 30-day history has no gaps. Stdlib only: a plain Python image runs the one
+  # script. It reads the public gateway(s) like any outsider would. Page on the
+  # box's loopback; from your PC: ssh <box> -N
+  # -L 8766:127.0.0.1:8766 -L 8767:127.0.0.1:8767 -L 8770:127.0.0.1:8770
+  tracker:
+    image: python:3.12-slim-bookworm
+    restart: unless-stopped
+    command: ["python", "/app/frontier_tracker.py", "--host", "0.0.0.0", "--no-browser", "--data", "/data"]
+    volumes:
+      - ../../scripts/frontier_tracker.py:/app/frontier_tracker.py:ro
+      - tracker-data:/data
+    read_only: true
+    ports: ["127.0.0.1:8770:8770"]
+    logging:
+      driver: json-file
+      options: { max-size: "5m", max-file: "2" }
+    profiles: ["frontier"]  # on via COMPOSE_PROFILES=miner,jobgen,frontier in .env
+
+  # Plain HTTP inside the tunnel; the edge VPS does HTTPS.
+  caddy:
+    # Caddy 2.10 + the rate_limit module (Dockerfile.caddy).
+    build:
+      context: .
+      dockerfile: Dockerfile.caddy
+    image: haruhi-caddy:local
+    restart: unless-stopped
+    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+    environment:
+      EDGE_WG_IP: ${EDGE_WG_IP:-10.8.0.1}   # trusted proxy in the Caddyfile
+    ports:
+      - "${WG_IP:-10.8.0.2}:8088:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ../caddy/routes.caddy:/etc/caddy/routes.caddy:ro
+    depends_on: [gateway, chain]
+
+volumes:
+  chain-data:
+  validator1-data:
+  validator2-data:
+  validator3-data:
+  gateway-data:
+  jobgen-data:
+  miner-data:
+  tracker-data:
+  miner8b-data:
+  miner120b-data:

@@ -1,0 +1,12 @@
+[Unit]
+Description=Haruhi: home box health check, alerts via ntfy
+After=docker.service haruhi-stack.service
+
+[Service]
+Type=oneshot
+User=haruhi
+WorkingDirectory=/opt/haruhi/deploy/home
+ExecStart=/bin/bash /opt/haruhi/deploy/home/healthcheck.sh
+# Exit 1 just means a check is failing; the alert has gone out already.
+SuccessExitStatus=1
+TimeoutStartSec=120

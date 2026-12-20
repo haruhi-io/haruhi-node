@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly: encrypted off-box backup of the home stack
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 UTC
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

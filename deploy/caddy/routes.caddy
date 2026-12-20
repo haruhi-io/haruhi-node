@@ -1,0 +1,42 @@
+# Public routes of a Haruhi network, shared by deploy/vps (all on one box) and
+# deploy/home (frontier box behind the edge VPS). Imported inside a site block.
+
+request_body {
+	max_size 2MB
+}
+
+# Chain: reads, and writes that prove themselves (signed transfers, signed
+# bond transactions, disputes carrying signed votes, miners' signed reveals,
+# and for other gateways: /work/relay, which takes only signed,
+# paid work, /work/hold, which needs the payer's signed job-bound payment, and
+# /work/release, which needs the placing gateway's signature). /work/submit,
+# /sync, /connect, /rpc and /htlc/* writes are for the operator only and must
+# never be public.
+@chain_read {
+	method GET
+	path /chain/health /chain/blocks /chain/block/* /chain/tx/* /chain/wallet/* /chain/htlc /chain/htlc/* /chain/work/pending /chain/work/committee /chain/work/pool /chain/work/judging /chain/consensus /chain/supply /chain/work/audit_committee /chain/work/job/* /chain/bond/*
+}
+@chain_send {
+	method POST
+	path /chain/tx/send /chain/bond/send /chain/work/dispute /chain/work/reveal /chain/work/relay /chain/work/hold /chain/work/release
+}
+handle @chain_read {
+	uri strip_prefix /chain
+	reverse_proxy chain:8332
+}
+handle @chain_send {
+	uri strip_prefix /chain
+	reverse_proxy chain:8332
+}
+# Named on purpose: Caddy sorts a bare path matcher (`handle /chain/*`) ahead
+# of named ones, which would 404 the allowed routes above. Named matchers keep
+# the order written here.
+@chain_other path /chain/*
+handle @chain_other {
+	respond "not public" 404
+}
+
+# Gateway: OpenAI-style API, model list, and the miner pull endpoints.
+handle {
+	reverse_proxy gateway:8080
+}

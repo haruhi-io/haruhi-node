@@ -1,0 +1,16 @@
+[Unit]
+Description=Haruhi testnet stack (docker compose)
+Requires=docker.service
+After=docker.service network-online.target wg-quick@haruhi.service
+Wants=network-online.target wg-quick@haruhi.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=haruhi
+WorkingDirectory=/opt/haruhi/deploy/home
+ExecStart=/usr/bin/docker compose up -d --remove-orphans
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

@@ -24,8 +24,8 @@ def job_kind_accepted(kind: object) -> bool:
 
 
 # Kind-specific parameters, always in the commitment. Text jobs use {}.
-# `image_sha256` is the hash of the exact image bytes for a later vision kind
-#. Unknown keys are refused so a reveal can't put free-form
+# `image_sha256` is the hash of the exact image bytes for a later vision kind.
+# Unknown keys are refused so a reveal can't put free-form
 # data on chain.
 ALLOWED_JOB_PARAM_KEYS = frozenset({"image_sha256"})
 _HEX64 = frozenset("0123456789abcdef")
@@ -133,8 +133,8 @@ class InferenceJob(BaseModel):
     escrow_atoms: int = 0
     requester: str = "gateway"
     status: JobStatus = JobStatus.PENDING
-    # Work units per output token, set by the gateway from its catalog
-    #; 1 for an uncatalogued model. Not part of the commitment;
+    # Work units per output token, set by the gateway from its catalog;
+    # 1 for an uncatalogued model. Not part of the commitment;
     # miners ignore it.
     work_weight: int = 1
     # Extra burned to jump the queue; included in escrow_atoms.

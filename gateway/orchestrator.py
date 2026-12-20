@@ -132,8 +132,8 @@ class Orchestrator:
             # would be an account no key can spend from.
             raise ReceiptError(f"the miner's payout address {payout!r} is not a valid haruhi address")
         # Output tokens, capped by what the job allowed (the miner cannot
-        # inflate its share), times the model's weight from the registry
-        #: a bigger model's token costs and earns more.
+        # inflate its share), times the model's weight from the registry:
+        # a bigger model's token costs and earns more.
         work_units = max(1, min(int(result.tokens_generated), int(job.max_tokens))) * max(1, int(job.work_weight))
         info = {"signed_work": True, "committee": drawn} if drawn else self._committee(job, payout)
         if drawn and payout != payout_hint:

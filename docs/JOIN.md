@@ -19,7 +19,7 @@ docker run -d --name haruhi-miner --restart unless-stopped \
   -p 127.0.0.1:8765:8765 \
   -v haruhi-miner:/data \
   -e GATEWAY_URL=https://gateway.haruhi.io \
-  ghcr.io/haruhi-io/haruhi-miner:latest
+  ghcr.io/haruhi-io/haruhi-miner:testnet
 ```
 
 Then watch it start:
@@ -46,7 +46,7 @@ The miner runs in Docker Desktop on 64-bit Intel or AMD Windows PCs (the image i
 2. Open PowerShell and run the start command on one line. PowerShell doesn't understand the `\` line breaks above:
 
    ```powershell
-   docker run -d --name haruhi-miner --restart unless-stopped -p 127.0.0.1:8765:8765 -v haruhi-miner:/data -e GATEWAY_URL=https://gateway.haruhi.io ghcr.io/haruhi-io/haruhi-miner:latest
+   docker run -d --name haruhi-miner --restart unless-stopped -p 127.0.0.1:8765:8765 -v haruhi-miner:/data -e GATEWAY_URL=https://gateway.haruhi.io ghcr.io/haruhi-io/haruhi-miner:testnet
    ```
 
 3. `docker logs -f haruhi-miner` and the dashboard work the same as on other systems.
@@ -173,8 +173,12 @@ curl https://gateway.haruhi.io/chain/wallet/balance/testhrh1pYOURADDRESS
 
 ```sh
 docker stop haruhi-miner && docker rm haruhi-miner          # stop (keeps your volume)
-docker pull ghcr.io/haruhi-io/haruhi-miner:latest               # update, then run the start command again
+docker pull ghcr.io/haruhi-io/haruhi-miner:testnet               # update, then run the start command again
 ```
+
+The image tag names the network: `:testnet` is the testnet and `:mainnet` will be mainnet. Updating never moves a miner from one to the other. If your start command still says `:latest`, it keeps working: `:latest` is the testnet image and always will be. Switch it to `:testnet` the next time you update.
+
+When mainnet starts, moving over is a step you take yourself. Nothing switches automatically, and the testnet keeps running. To move, start a second container from `:mainnet` with its own volume and a mainnet payout address (`haruhi1…`). Don't reuse the testnet volume: its wallet is a testnet wallet, and a mainnet miner refuses to open it. The steps will be in the launch announcement.
 
 ## Without Docker
 

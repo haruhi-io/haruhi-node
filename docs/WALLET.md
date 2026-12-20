@@ -146,6 +146,17 @@ the block explorer at haruhi.io/explorer reads them.
 
 An encrypted wallet file: `python -m wallet encrypt` (scrypt, then AES-256-GCM). Commands then ask for the passphrase, or read it from the file named in `HARUHI_PASSPHRASE_FILE`. On mainnet a wallet can't be written unencrypted.
 
+## Moving to mainnet
+
+Nothing moves from the testnet to mainnet. No balance carries over, and no wallet file either. When mainnet starts, each user makes a new mainnet wallet. No update does it for them, and the wallet has no switch that re-points an open wallet at the other network.
+
+- **A wallet file belongs to one network.** The file records the network it was made on, and opening it under another `NETWORK` is refused (see "Seed phrase"). A testnet file stays a testnet file.
+- **Make a new wallet with a new phrase:** `NETWORK=mainnet python -m wallet create`. Mainnet requires a passphrase (see "Send coins"), so the wallet asks for one. The testnet phrase would work, because mainnet uses coin type 1031 and so derives different keys from the same phrase. But testnet phrases sat in plaintext files and in copied test setups. Treat them as exposed and don't put real coins behind one.
+- **Keep the testnet wallet if you like.** The testnet keeps running after launch as the place rule changes go first. Its coins stay worthless.
+- **Telling them apart.** Mainnet addresses start `haruhi1…` and testnet addresses `testhrh1…`. Every process refuses an address from the other network. Screens that show a testnet balance must label it as testnet, so nobody can sell testnet HRH to someone as the real coin.
+- **No auto-update changes networks.** The miner image is tagged per network (`:testnet`, `:mainnet`), so updating a testnet miner, even automatically, keeps it on the testnet. Moving a miner is the user's own step ([JOIN.md](JOIN.md) "Stop or update").
+- **If a screen ever offers a choice of network,** it picks which wallet file to open (one per network). It never converts or re-points the open wallet, and after launch it defaults to mainnet.
+
 ## Not included yet
 
 - Hardware wallets (the derivation paths above are what a Ledger or Trezor app would use)

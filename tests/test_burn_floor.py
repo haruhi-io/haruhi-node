@@ -70,6 +70,33 @@ class SelfDealingTests(unittest.TestCase):
             floor = floor_per_unit(R, w.median(1000))
             self.assertLessEqual(self.profit(floor, honest, fake), 0, fake)
 
+    def test_a_lone_tiny_job_took_the_whole_reward_before_reward_by_work(self) -> None:
+        """A quiet minute with no honest work: one tiny self-paid job makes the
+        block alone. With a full reward it collects R for a few units of burn."""
+        median = 500
+        floor = floor_per_unit(R, median)
+        self.assertGreater(R - 10 * floor, 0.95 * R)
+
+    def test_reward_by_work_makes_any_block_break_even_at_best(self) -> None:
+        """Self-dealing in a block of its own: mint reward-by-work, burn the floor."""
+        old = chain_node.REWARD_BY_WORK_FROM_HEIGHT
+        h = max(chain_node.FEE_REQUIRED_FROM_HEIGHT, chain_node.BURN_FLOOR_ADAPTIVE_FROM_HEIGHT) + 1
+        try:
+            chain_node.REWARD_BY_WORK_FROM_HEIGHT = 0
+            for median in (1, 7, 500, 1_000, 123_457):
+                w = WorkWindow(10)
+                for _ in range(10):
+                    w.push(median)
+                floor = floor_per_unit(reward_atoms(h), median)
+                for units in (1, 3, median // 2 or 1, median, median + 1, 10 * median):
+                    minted = chain_node.block_reward_atoms(h, units, w)
+                    self.assertLessEqual(minted, reward_atoms(h))
+                    self.assertLessEqual(minted - floor * units, 0, (median, units))
+                self.assertEqual(chain_node.block_reward_atoms(h, median, w), reward_atoms(h))
+                self.assertEqual(chain_node.block_reward_atoms(h, 10 * median, w), reward_atoms(h))
+        finally:
+            chain_node.REWARD_BY_WORK_FROM_HEIGHT = old
+
     def test_faking_half_the_window_is_needed_to_move_it(self) -> None:
         w = WorkWindow(100)
         for i in range(100):
@@ -180,6 +207,69 @@ class ChainFloorTests(unittest.TestCase):
         result = chain_node.load_chain(self.log)
         self.assertEqual(result["height"], 3)  # block 4 dropped on replay
         self.assertEqual(result["dropped"], 1)
+
+
+class RewardByWorkTests(ChainFloorTests):
+    """From REWARD_BY_WORK_FROM_HEIGHT a block mints reward * min(work, median) / median."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._old_rbw = chain_node.REWARD_BY_WORK_FROM_HEIGHT
+        chain_node.REWARD_BY_WORK_FROM_HEIGHT = 0
+
+    def tearDown(self) -> None:
+        chain_node.REWARD_BY_WORK_FROM_HEIGHT = self._old_rbw
+        super().tearDown()
+
+    def coinbase(self, block) -> int:
+        return block["tx"][0]["value_atoms"]
+
+    def test_a_light_block_mints_its_share_and_replays(self) -> None:
+        # Window [1,000,000]; empty slots count as the 1,000,000 bootstrap: median 1,000,000.
+        self.paid(250_000, burn=self.floor() * 250_000)
+        block = chain_node.seal_block(now=tip_time() + INTERVAL)
+        self.assertEqual(self.coinbase(block), reward_atoms(2) // 4)
+        self.assertEqual(sum(o["value_atoms"] for o in block["tx"][0]["outputs"]), reward_atoms(2) // 4)
+        _reset()
+        self.assertEqual(chain_node.load_chain(self.log), {"height": 2, "dropped": 0})
+
+    def test_bootstrap_blocks_still_mint_the_full_reward(self) -> None:
+        # Block 1 (before FEE_REQUIRED_FROM_HEIGHT) carried no burn at all.
+        self.assertEqual(self.coinbase(chain_node._blocks[1]), reward_atoms(1))
+        self.assertEqual(chain_node.block_reward_atoms(1, 1), reward_atoms(1))
+
+    def test_a_full_coinbase_on_a_light_block_is_refused(self) -> None:
+        """A block sealed by a node without the rule mints the whole reward for
+        little work; a node with the rule drops it on replay."""
+        chain_node.REWARD_BY_WORK_FROM_HEIGHT = 10**12
+        self.paid(10, burn=self.floor() * 10)
+        block = chain_node.seal_block(now=tip_time() + INTERVAL)
+        self.assertEqual(self.coinbase(block), reward_atoms(2))
+        chain_node.REWARD_BY_WORK_FROM_HEIGHT = 0
+        _reset()
+        self.assertEqual(chain_node.load_chain(self.log), {"height": 1, "dropped": 1})
+
+    def test_activation_height_keeps_old_blocks_valid(self) -> None:
+        chain_node.REWARD_BY_WORK_FROM_HEIGHT = 3
+        self.paid(10, burn=self.floor() * 10)
+        self.assertEqual(self.coinbase(chain_node.seal_block(now=tip_time() + INTERVAL)), reward_atoms(2))
+        self.paid(10, burn=self.floor() * 10)
+        light = chain_node.seal_block(now=tip_time() + INTERVAL)
+        self.assertLess(self.coinbase(light), reward_atoms(3))
+        _reset()
+        self.assertEqual(chain_node.load_chain(self.log), {"height": 3, "dropped": 0})
+        self.assertEqual(chain_node.consensus_settings()["REWARD_BY_WORK_FROM_HEIGHT"], "3")
+
+    def test_supply_separates_unminted_from_burned(self) -> None:
+        burn = self.floor() * 250_000
+        self.paid(250_000, burn=burn)
+        chain_node.seal_block(now=tip_time() + INTERVAL)
+        sup = chain_node.supply()
+        self.assertEqual(sup["scheduled_atoms"], reward_atoms(1) + reward_atoms(2))
+        self.assertEqual(sup["minted_atoms"], reward_atoms(1) + reward_atoms(2) // 4)
+        self.assertEqual(sup["unminted_atoms"], reward_atoms(2) - reward_atoms(2) // 4)
+        self.assertEqual(sup["removed_atoms"], burn)
+        self.assertEqual(sup["exists_atoms"] + sup["removed_atoms"], sup["minted_atoms"])
 
 
 if __name__ == "__main__":

@@ -65,6 +65,8 @@ services:
       # height it starts at on a chain that predates it (0 = from genesis).
       BURN_FLOOR_WORK_TARGET: ${BURN_FLOOR_WORK_TARGET:-1000}
       BURN_FLOOR_ADAPTIVE_FROM_HEIGHT: ${BURN_FLOOR_ADAPTIVE_FROM_HEIGHT:-0}
+      # Reward by work (docs/tokenomics.md): on a chain that predates it, the first height past the tip.
+      REWARD_BY_WORK_FROM_HEIGHT: ${REWARD_BY_WORK_FROM_HEIGHT:-0}
       RPC_PASSWORD: ${RPC_PASSWORD:?set RPC_PASSWORD in .env}
     volumes: [chain-data:/data]
 
@@ -229,6 +231,11 @@ services:
       JOBGEN_WALLET: /data/wallet.json
       JOBGEN_INTERVAL_S: ${JOBGEN_INTERVAL_S:-60}
       JOBGEN_JOBS_PER_MINER: ${JOBGEN_JOBS_PER_MINER:-1}
+      # Own miners (their earnings come back through the refill) get a job every round;
+      # outside miners get what the stash allows over the runway.
+      JOBGEN_OWN_ADDRESSES: ${JOBGEN_OWN_ADDRESSES:-}
+      JOBGEN_RUNWAY_HOURS: ${JOBGEN_RUNWAY_HOURS:-336}
+      JOBGEN_RESERVE_COINS: ${JOBGEN_RESERVE_COINS:-100}
       JOBGEN_MAX_JOBS: ${JOBGEN_MAX_JOBS:-20}
       JOBGEN_MAX_TOKENS: ${JOBGEN_MAX_TOKENS:-96}
       JOBGEN_MODEL: ${JOBGEN_MODEL:-}

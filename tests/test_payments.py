@@ -74,11 +74,15 @@ class ChainPaymentTests(unittest.TestCase):
         req = work(self.miner, units=50)
         req.payment = self._pay(self.miner, atoms=20_000, burn=5_000)
         chain_node.submit_work(req)
+        # A paid block with less than the median work mints only its share.
+        reward = chain_node.block_reward_atoms(2, 50)
+        self.assertLess(reward, reward_atoms(2))
         block = chain_node.seal_block(now=tip_time() + INTERVAL)
         self.assertEqual(block["pouw"]["work"][0]["payment_txid"], req.payment.txid)
-        self.assertEqual(chain_node._balances[self.miner], reward_atoms(2) + 20_000)
+        self.assertEqual(block["tx"][0]["value_atoms"], reward)
+        self.assertEqual(chain_node._balances[self.miner], reward + 20_000)
         self.assertEqual(chain_node._balances[self.payer], self.funded - 25_000)
-        burned = reward_atoms(1) + reward_atoms(2) - sum(chain_node._balances.values())
+        burned = reward_atoms(1) + reward - sum(chain_node._balances.values())
         self.assertEqual(burned, 5_000)
 
     def test_burn_below_floor_refused(self) -> None:

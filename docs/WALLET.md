@@ -138,7 +138,7 @@ Chain API:
 - `GET /wallet/history/{address}` (newest first, `limit` up to 500)
 - `GET /tx/{txid}`: one transaction or settled work event, confirmed (with its block, `confirmations` and `final`) or pending (`confirmations` 0)
 - `GET /block/{height or hash}`: one block, with each entry's id in `txids`, its `confirmations` and `final`
-- `GET /supply`: coins that exist now (`exists_atoms`: spendable plus locked in swaps, deposits and held mining pay), what the schedule has issued (`scheduled_atoms`) and the difference burned (`removed_atoms`), all in atoms (1 HRH = 10^8)
+- `GET /supply`: coins that exist now (`exists_atoms`: spendable plus locked in swaps, deposits and held mining pay), the most the schedule allows (`scheduled_atoms`), what the coinbases actually minted (`minted_atoms`; less once a block carries under the median work, [tokenomics.md](tokenomics.md) "Reward by work"), the part never issued (`unminted_atoms`) and what was burned (`removed_atoms` = minted − exists), all in atoms (1 HRH = 10^8)
 - `GET /blocks?summary=true&before=N`: small per-block summaries, newest first, for paging back
 
 The read routes are public through the gateway at `https://gateway.haruhi.io/chain/...`;

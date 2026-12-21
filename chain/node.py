@@ -159,6 +159,17 @@ BURN_FLOOR_WINDOW_BLOCKS = int(os.getenv("BURN_FLOOR_WINDOW_BLOCKS", "1440"))  #
 # replays. 0 = adaptive from genesis (new chains, mainnet).
 BURN_FLOOR_ADAPTIVE_FROM_HEIGHT = int(os.getenv("BURN_FLOOR_ADAPTIVE_FROM_HEIGHT", "0"))
 LEGACY_BURN_FLOOR_WORK_TARGET = 1_000_000
+# Reward by work (hard-fork switch): from this height a block mints
+#   reward(h) * min(work units in the block, median) // median
+# with the same median the burn floor uses. A block with less work than the
+# median mints only its share of the reward, so a lone tiny job in a quiet
+# minute (burning floor * a few units) no longer takes the whole reward:
+# faking breaks even at best in every block, not only in full ones. The rest
+# is never issued. 0 = from genesis (new chains, mainnet); a chain that
+# predates it sets the first height past its tip. Only active together with
+# the adaptive floor and once jobs must be paid (FEE_REQUIRED_FROM_HEIGHT):
+# before that a job is free anyway, so the bootstrap mints full rewards.
+REWARD_BY_WORK_FROM_HEIGHT = int(os.getenv("REWARD_BY_WORK_FROM_HEIGHT", "0"))
 AUTO_SEAL = os.getenv("AUTO_SEAL", "1") not in ("0", "false", "False")
 # Follower mode: with UPSTREAM_URL set (a sealing node, e.g.
 # https://gateway.haruhi.io/chain) this node never seals. Every
@@ -893,6 +904,20 @@ def burn_floor_per_unit(height: int, window: WorkWindow | None = None) -> int:
     return floor_per_unit(reward_atoms(max(1, height)), median_work(window))
 
 
+def _work_list_units(work: list[dict[str, Any]]) -> int:
+    return sum(int(e.get("work_units", 0)) for e in work)
+
+
+def block_reward_atoms(height: int, work_units: int, window: WorkWindow | None = None) -> int:
+    """What the coinbase of a block at `height` with `work_units` of work mints.
+    `window` must hold the blocks before `height` (default: the live chain's)."""
+    full = reward_atoms(height)
+    if height < max(REWARD_BY_WORK_FROM_HEIGHT, BURN_FLOOR_ADAPTIVE_FROM_HEIGHT, FEE_REQUIRED_FROM_HEIGHT):
+        return full
+    median = max(1, median_work(window))
+    return full * min(max(0, int(work_units)), median) // median
+
+
 def min_burn_atoms(work_units: int, height: int, window: WorkWindow | None = None) -> int:
     return burn_floor_per_unit(height, window) * max(1, int(work_units))
 
@@ -997,7 +1022,8 @@ def _link_ok(prev: dict[str, Any], block: dict[str, Any], seen_jobs: set[str] | 
       votes verify (chain/committee.py)
     * a job-bound (self-pay) transfer is the payment of a work entry in this
       block carrying the same job commitment
-    * exactly one coinbase, first, worth exactly the scheduled reward, and
+    * exactly one coinbase, first, worth exactly `block_reward_atoms` (the
+      scheduled reward, scaled down by work from REWARD_BY_WORK_FROM_HEIGHT), and
       split across addresses exactly as `split_reward` says
     * a dispute is provable from the chain before it (`chain`, indexed by
       height) and names exactly the validators its evidence convicts
@@ -1088,7 +1114,7 @@ def _link_ok(prev: dict[str, Any], block: dict[str, Any], seen_jobs: set[str] | 
         coinbases = [t for t in txs if t.get("coinbase")]
         if len(coinbases) != 1 or txs[0] is not coinbases[0]:
             return False
-        reward = reward_atoms(height)
+        reward = block_reward_atoms(height, _work_list_units(work), window)
         if int(coinbases[0].get("value_atoms", -1)) != reward:
             return False
         if coinbases[0].get("outputs") != split_reward(reward, work, height):
@@ -1433,7 +1459,7 @@ def health() -> dict[str, Any]:
 _CONSENSUS_INTS = (
     "POUW_ACTIVATION_HEIGHT", "SIGNED_WORK_FROM_HEIGHT", "BLOCK_INTERVAL_S", "MAX_WORK_PER_BLOCK",
     "FEE_REQUIRED_FROM_HEIGHT", "BURN_FLOOR_WORK_TARGET", "BURN_FLOOR_WINDOW_BLOCKS",
-    "BURN_FLOOR_ADAPTIVE_FROM_HEIGHT", "MIN_TX_FEE_ATOMS", "HTLC_MIN_BLOCKS", "HTLC_MAX_BLOCKS",
+    "BURN_FLOOR_ADAPTIVE_FROM_HEIGHT", "REWARD_BY_WORK_FROM_HEIGHT", "MIN_TX_FEE_ATOMS", "HTLC_MIN_BLOCKS", "HTLC_MAX_BLOCKS",
     # Nodes with different limits would split on a deep fork, and the published finality is this + 1.
     "MAX_REORG_BLOCKS",
 )
@@ -2072,7 +2098,6 @@ def seal_block(now: float | None = None) -> dict[str, Any] | None:
         if t < _next_seal_at_locked():
             return None
         height = tip["height"] + 1
-        reward = reward_atoms(height)
         # Snapshot so a block with no payable work leaves state untouched.
         # Every job must pass the same proof check other nodes will run on this
         # block (a seed that grew too old, work queued before activation, a
@@ -2119,6 +2144,7 @@ def seal_block(now: float | None = None) -> dict[str, Any] | None:
                 _htlc_pool.pop(txid, None)
             _pending_work[:] = keep
             return None
+        reward = block_reward_atoms(height, _work_list_units(work), _work_window)
         outputs = split_reward(reward, work, height)
         txs: list[dict[str, Any]] = [
             {
@@ -2318,16 +2344,35 @@ def _emitted_atoms_locked(height: int) -> int:
     return total
 
 
+# Coins the coinbases actually minted up to a height: (height, hash there, atoms).
+_minted_mark: tuple[int, str, int] = (0, "", 0)
+
+
+def _minted_atoms_locked(height: int) -> int:
+    """Sum of coinbase values in blocks 1..height of the live chain. Below the
+    schedule from REWARD_BY_WORK_FROM_HEIGHT (a light block mints less)."""
+    global _minted_mark
+    h, mark_hash, total = _minted_mark  # _blocks[i] is the block at height i
+    if h > height or (h and _blocks[h]["hash"] != mark_hash):
+        h, total = 0, 0  # reorg below the mark: recount
+    for x in range(h + 1, height + 1):
+        total += sum(int(t.get("value_atoms", 0)) for t in _blocks[x].get("tx") or [] if t.get("coinbase"))
+    _minted_mark = (height, _blocks[height]["hash"], total)
+    return total
+
+
 @app.get("/supply")
 def supply() -> dict[str, Any]:
     """Coin supply for explorers and exchanges, in atoms (1 HRH = 10^8).
 
     `exists` is every coin on chain now: spendable balances plus coins in open
     swap locks, validator deposits (active and on their way out) and mining
-    pay held until its checks end. `scheduled` is what the emission schedule
-    has issued up to the tip; `removed` = scheduled - exists, the coins burned
-    (fees, burns on jobs, slashes, unclaimed rewards). There is no premine and
-    no founder allocation."""
+    pay held until its checks end. `scheduled` is the most the emission
+    schedule allows up to the tip; `minted` is what the coinbases actually
+    issued (less from REWARD_BY_WORK_FROM_HEIGHT, when a block carries less
+    than the median work); `unminted` = scheduled - minted, never issued;
+    `removed` = minted - exists, the coins burned (fees, burns on jobs,
+    slashes, unclaimed rewards). There is no premine and no founder allocation."""
     with _chain_lock:
         tip = _blocks[-1]["height"]
         spendable = sum(int(v) for v in _balances.values())
@@ -2339,15 +2384,18 @@ def supply() -> dict[str, Any]:
         }
         exists = spendable + sum(locked.values())
         scheduled = _emitted_atoms_locked(tip)
+        minted = _minted_atoms_locked(tip)
     return {
         "height": tip,
         "exists_atoms": exists,
         "spendable_atoms": spendable,
         "locked_atoms": locked,
         "scheduled_atoms": scheduled,
-        "removed_atoms": scheduled - exists,
+        "minted_atoms": minted,
+        "unminted_atoms": scheduled - minted,
+        "removed_atoms": minted - exists,
         "exists_coins": exists / 100_000_000,
-        "next_block_reward_atoms": reward_atoms(tip + 1),
+        "next_block_reward_atoms": reward_atoms(tip + 1),  # at most; scaled by work
     }
 
 

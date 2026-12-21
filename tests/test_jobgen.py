@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 import gateway.app as gateway_app
 from chain import node as chain_node
 from gateway.jobgen import (ATOMS_PER_COIN, CANARIES, FIXED, FUNDING_LABEL, Config, JobGenerator,
-                            make_prompt, plan_models, round_cost_atoms)
+                            make_prompt, round_cost_atoms, servable_models)
 from wallet.refill import one_job_atoms
 from haruhi_wallet.tx import build_signed_transfer
 
@@ -83,79 +83,150 @@ class RoundCostTests(unittest.TestCase):
         self.assertEqual(one_job_atoms(price, 96), round_cost_atoms(models, ["small"], 96))
 
 
-class PlanTests(unittest.TestCase):
-    def test_weights_models_by_node_count(self) -> None:
-        plan = plan_models([model("big", 1), model("small", 3)], 8)
-        self.assertEqual(plan.count("small"), 6)
-        self.assertEqual(plan.count("big"), 2)
-
+class ServableTests(unittest.TestCase):
     def test_skips_unserved_models_and_auto(self) -> None:
-        plan = plan_models(
-            [model("pouw-auto", 0), model("idle", 0, available=False), model("live", 2)], 3
-        )
-        self.assertEqual(plan, ["live"] * 3)
+        live = servable_models([model("pouw-auto", 3), model("idle", 1, available=False),
+                                model("none", 0), model("live", 2)])
+        self.assertEqual(live, {"live"})
 
     def test_skips_uncatalogued_models(self) -> None:
         ft = model("sha256:" + "ab" * 32, 5)
         ft["pouw"]["catalogued"] = False
-        self.assertEqual(plan_models([ft, model("live", 1)], 2), ["live", "live"])
-        self.assertEqual(plan_models([ft], 2, only=ft["id"]), [])
+        self.assertEqual(servable_models([ft, model("live", 1)]), {"live"})
+        self.assertEqual(servable_models([ft], only=ft["id"]), set())
 
     def test_pinned_model_only_when_live(self) -> None:
         models = [model("a", 1), model("b", 1)]
-        self.assertEqual(plan_models(models, 2, only="b"), ["b", "b"])
-        self.assertEqual(plan_models(models, 2, only="gone"), [])
-
-    def test_nothing_live_means_no_jobs(self) -> None:
-        self.assertEqual(plan_models([model("a", 0, available=False)], 5), [])
-        self.assertEqual(plan_models([model("a", 1)], 0), [])
+        self.assertEqual(servable_models(models, only="b"), {"b"})
+        self.assertEqual(servable_models(models, only="gone"), set())
 
     def test_prompts_vary(self) -> None:
         rng = random.Random(1)
         self.assertGreater(len({make_prompt(rng) for _ in range(50)}), 20)
 
 
-class PayerAssignmentTests(unittest.TestCase):
-    """An account that can't afford its job runs the cheapest one instead of
-    sitting idle: if every account waited for a top-up, no job would make the
-    block that confirms it."""
+OWN, OUT_A, OUT_B = "testhrh1own", "testhrh1outa", "testhrh1outb"
+HRH = ATOMS_PER_COIN
 
-    def test_short_account_gets_the_cheapest_job(self) -> None:
-        price = {"big": 100 * ATOMS_PER_COIN, "small": ATOMS_PER_COIN}  # per 1k tokens
-        models = [{"id": mid, "pouw": {"available": True, "nodes": 1, "min_price_atoms_per_1k_tokens": p}}
-                  for mid, p in price.items()]
-        gen = JobGenerator(Config(gateway_url="http://gw", max_tokens=1000, max_coins=1000),
-                           client=mock.Mock(), rng=random.Random(1), chain=mock.Mock(), store=mock.Mock())
-        gen.chain.in_bootstrap.return_value = False
-        gen.live_miners = lambda: 2
-        gen.models = lambda: models
-        big, small = round_cost_atoms(models, ["big"], 1000), round_cost_atoms(models, ["small"], 1000)
-        seen = {}
-        def ready(count, per_job, min_atoms):
-            seen.update(per_job=per_job, min_atoms=min_atoms)
-            return {"jobgen-1": big, "jobgen-2": big - 1}   # the second can't afford "big"
-        gen.ready_payers = ready
-        sent = []
-        gen.send_job = lambda mid, payer: sent.append((mid, payer)) or ("ok", "m", None)
-        res = gen.run_round()
-        self.assertEqual(seen, {"per_job": big, "min_atoms": small})
-        self.assertEqual(res.ok, 2)
-        self.assertEqual(dict((p, m) for m, p in sent)["jobgen-2"], "small")  # it can't afford "big"
 
-    def test_one_funded_account_still_spreads_jobs_over_models(self) -> None:
-        models = [{"id": mid, "pouw": {"available": True, "nodes": 1, "min_price_atoms_per_1k_tokens": 1000}}
-                  for mid in ("a-model", "b-model", "c-model")]
-        gen = JobGenerator(Config(gateway_url="http://gw", max_tokens=100, max_coins=1000),
-                           client=mock.Mock(), rng=random.Random(3), chain=mock.Mock(), store=mock.Mock())
+def offer(miner_id: str, payout: str, *models: str) -> dict:
+    return {"miner_id": miner_id, "payout_address": payout, "models": [{"model_id": m} for m in models]}
+
+
+class BudgetTests(unittest.TestCase):
+    """Own miners every round; outside miners as the stash allows, in turn,
+    never moved to a cheaper model."""
+
+    PRICES = {"small": 10 * HRH, "big": 100 * HRH}  # per 1k tokens; 100 tokens a job
+
+    def setUp(self) -> None:
+        self.models = [{"id": mid, "pouw": {"available": True, "nodes": 1, "min_price_atoms_per_1k_tokens": p}}
+                       for mid, p in self.PRICES.items()]
+        self.cost = {mid: round_cost_atoms(self.models, [mid], 100) for mid in self.PRICES}
+
+    def generator(self, offers: list[dict], balance: int, **cfg) -> JobGenerator:
+        models = self.models
+        conf = dict(gateway_url="http://gw", max_tokens=100, max_coins=1000, own_addresses=(OWN,),
+                    runway_hours=1.0, reserve_coins=0.0)
+        conf.update(cfg)
+        gen = JobGenerator(Config(**conf), client=mock.Mock(), rng=random.Random(1),
+                           chain=mock.Mock(), store=mock.Mock())
         gen.chain.in_bootstrap.return_value = False
-        gen.live_miners = lambda: 3
+        gen.offers = lambda: offers
         gen.models = lambda: models
-        gen.ready_payers = lambda count, per_job, min_atoms: {"jobgen-1": 10**12}
-        sent = []
-        gen.send_job = lambda mid, payer: sent.append(mid) or ("ok", "m", None)
+        gen.balance_atoms = lambda: balance
+        gen.ready_payers = lambda count, per_job, min_atoms: {f"jobgen-{i}": 10**15 for i in range(1, count + 1)}
+        self.sent: list[tuple[str, str]] = []
+        self.outcome = "ok"
+        gen.send_job = lambda mid, payer, addr="": self.sent.append((mid, addr)) or (self.outcome, addr, None)
+        return gen
+
+    def round_after(self, gen: JobGenerator, seconds: float):
+        """A round as if `seconds` passed since the last one."""
+        import time
+        gen._budget_at = time.monotonic() - seconds
+        self.sent.clear()
+        return gen.run_round()
+
+    def test_own_miners_get_a_job_even_with_no_outside_budget(self) -> None:
+        gen = self.generator([offer("m-own", OWN, "small"), offer("m-a", OUT_A, "small")], balance=0)
+        for _ in range(5):
+            res = self.round_after(gen, 60)
+            self.assertEqual(self.sent, [("small", OWN)])
+            self.assertEqual(res.outside_waiting, 1)
+
+    def test_outside_budget_follows_the_balance_over_the_runway(self) -> None:
+        # 1 job of "small" costs cost["small"]; a balance of 3,600 of them over 1 h is one per second.
+        gen = self.generator([offer("m-a", OUT_A, "small")], balance=0)
+        self.assertEqual(gen.outside_rate(3600 * self.cost["small"]), self.cost["small"])
+        gen.cfg.reserve_coins = 1.0
+        self.assertEqual(gen.outside_rate(HRH), 0.0)  # the reserve is never budgeted
+        self.assertGreater(gen.outside_rate(HRH + 1), 0.0)
+
+    def test_a_small_stash_still_serves_outside_miners_now_and_then(self) -> None:
+        # Enough for one outside job per 10 minutes.
+        balance = int(self.cost["small"] * 6)
+        gen = self.generator([offer("m-a", OUT_A, "small")], balance=balance)
+        served = 0
         for _ in range(30):
-            gen.run_round()
-        self.assertEqual(set(sent), {"a-model", "b-model", "c-model"})  # not "a-model" every round
+            self.round_after(gen, 60)
+            served += len(self.sent)
+        self.assertEqual(served, 3)
+
+    def test_outside_miners_take_turns(self) -> None:
+        gen = self.generator([offer("m-a", OUT_A, "small"), offer("m-b", OUT_B, "small")],
+                             balance=int(self.cost["small"] * 60))  # one job a minute
+        got = []
+        for _ in range(6):
+            self.round_after(gen, 60)
+            got += [addr for _, addr in self.sent]
+        self.assertEqual(got.count(OUT_A), 3)
+        self.assertEqual(got.count(OUT_B), 3)
+
+    def test_a_dear_miner_waiting_is_not_skipped_for_a_cheap_one(self) -> None:
+        """The cheap-model spiral: when money ran short, every job went to the
+        cheapest model. Now the miner waiting longest is served first."""
+        gen = self.generator([offer("m-a", OUT_A, "big"), offer("m-b", OUT_B, "small")],
+                             balance=int(self.cost["small"] * 60))
+        gen.last_served["m-b"] = 1.0  # m-a has waited longer
+        order = []
+        for _ in range(30):
+            self.round_after(gen, 60)
+            order += [addr for _, addr in self.sent]
+        self.assertTrue(order)
+        self.assertEqual(order[0], OUT_A)  # saved up for the dear job, not spent on the cheap one
+        self.assertIn(OUT_B, order)
+
+    def test_a_job_no_account_can_pay_waits_on_its_model(self) -> None:
+        gen = self.generator([offer("m-own", OWN, "big")], balance=0)
+        gen.ready_payers = lambda count, per_job, min_atoms: {"jobgen-1": self.cost["big"] - 1}
+        with self.assertLogs("jobgen", "INFO") as logs:
+            res = self.round_after(gen, 60)
+        self.assertEqual((res.sent, self.sent), (0, []))
+        self.assertTrue(any("no paying account" in line for line in logs.output))
+
+    def test_a_failed_outside_job_gives_its_budget_back(self) -> None:
+        gen = self.generator([offer("m-a", OUT_A, "small")], balance=int(self.cost["small"] * 60))
+        self.outcome = "failed"
+        self.round_after(gen, 60)
+        self.assertEqual(len(self.sent), 1)
+        self.assertGreaterEqual(gen.budget, self.cost["small"])  # refunded
+        self.assertNotIn("m-a", gen.last_served)  # and it stays first in line
+
+    def test_miners_serving_several_models_rotate(self) -> None:
+        gen = self.generator([offer("m-own", OWN, "big", "small")], balance=0)
+        seen = set()
+        for _ in range(4):
+            self.round_after(gen, 60)
+            seen |= {mid for mid, _ in self.sent}
+        self.assertEqual(seen, {"big", "small"})
+
+    def test_bootstrap_sends_every_miner_a_job_without_a_budget(self) -> None:
+        gen = self.generator([offer("m-own", OWN, "small"), offer("m-a", OUT_A, "small")], balance=0)
+        gen.chain.in_bootstrap.return_value = True
+        gen._ensure_account = lambda label: label
+        res = self.round_after(gen, 60)
+        self.assertEqual(res.sent, 2)
 
 
 class FundingPaysTests(unittest.TestCase):
@@ -237,6 +308,14 @@ class ConfigTests(unittest.TestCase):
                          ("http://chain:8332", "/data/wallet.json", 100.0))
         self.assertFalse(hasattr(cfg, "api_key"))
         self.assertFalse(cfg.log_answers)
+        self.assertEqual((cfg.own_addresses, cfg.runway_hours, cfg.reserve_coins), ((), 336.0, 100.0))
+
+    def test_own_addresses_and_budget(self) -> None:
+        env = {"NETWORK": "testnet", "JOBGEN_OWN_ADDRESSES": " a , b,", "JOBGEN_RUNWAY_HOURS": "48",
+               "JOBGEN_RESERVE_COINS": "5"}
+        with mock.patch.dict(os.environ, env):
+            cfg = Config.from_env()
+        self.assertEqual((cfg.own_addresses, cfg.runway_hours, cfg.reserve_coins), (("a", "b"), 48.0, 5.0))
 
     def test_log_answers_switch(self) -> None:
         with mock.patch.dict(os.environ, {"NETWORK": "testnet", "JOBGEN_LOG_ANSWERS": "1"}):
@@ -249,7 +328,9 @@ class RoundAgainstGatewayTests(GatewayEnv):
 
     def setUp(self) -> None:
         super().setUp()
-        cfg = Config(gateway_url="http://testserver", jobs_per_miner=2, max_tokens=16, max_coins=1)
+        # The test miner is the frontier's own: it gets jobs every round, unbudgeted.
+        cfg = Config(gateway_url="http://testserver", jobs_per_miner=2, max_tokens=16, max_coins=1,
+                     own_addresses=(self.miner,))
         self.gen = JobGenerator(cfg, client=TestClient(gateway_app.app), rng=random.Random(7),
                                 chain=InProcessChain(), store=self.store)
 

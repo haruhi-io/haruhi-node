@@ -109,10 +109,11 @@ class ChainBindingTests(_ChainEnv):
     def test_bound_payment_pays_its_job(self) -> None:
         pay = self.bound(self.miner)
         self.submit(pay)
+        reward = chain_node.block_reward_atoms(2, 50)
         block = chain_node.seal_block(now=tip_time() + INTERVAL)
         entry = block["pouw"]["work"][0]
         self.assertEqual((entry["payment_txid"], entry["job_commitment"]), (pay.txid, COMMIT))
-        self.assertEqual(chain_node._balances[self.miner], reward_atoms(2) + 20_000)
+        self.assertEqual(chain_node._balances[self.miner], reward + 20_000)
         self.assertEqual(chain_node._balances[self.payer], self.funded - 25_000)
         self.assertTrue(chain_node._link_ok(chain_node._blocks[-2], block))
 
@@ -315,7 +316,7 @@ class GatewaySelfPayTests(_ChainEnv):
         self.assertEqual(block["pouw"]["work"][0]["payment_txid"], tx.txid)
         self.assertEqual(chain_node._balances[self.payer], self.funded - price["total_atoms"])
         self.assertEqual(chain_node._balances[self.miner],
-                         before_miner + price["to_miner_atoms"] + reward_atoms(2))
+                         before_miner + price["to_miner_atoms"] + block["tx"][0]["value_atoms"])
 
     def test_a_job_runs_once(self) -> None:
         prepared = self.prepare().json()

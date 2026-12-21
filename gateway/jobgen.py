@@ -2,9 +2,22 @@
 
 Blocks only happen when there are requests, so on a quiet testnet an outside
 miner sits idle and earns nothing. This service sends a steady trickle of
-short prompts through the gateway: each round (one block interval by default)
-it sends about one job per live miner, so every miner lands work in every
-block. The gateway's matcher rotates equal offers, which spreads the jobs.
+short prompts through the gateway, each to a chosen miner.
+
+Its coins are a stash, not an income. Jobs burn about one block reward per
+block (the adaptive floor), and the frontier's own miners hand everything
+they earn back (deploy/home/refill-jobgen.sh), so their jobs cost the
+generator nothing overall. An outside miner keeps what it earns, so every
+outside job spends the stash for good. Each round therefore:
+
+* sends a job to every own miner (JOBGEN_OWN_ADDRESSES): the chain never
+  stalls while one is live;
+* sends outside miners only what a budget allows: the balance above
+  JOBGEN_RESERVE_COINS, spread over JOBGEN_RUNWAY_HOURS. The budget shrinks
+  with the stash but never reaches zero. Outside miners are served in turn
+  (longest waiting first), and a job that doesn't fit waits for the next
+  round: it is never moved to a cheaper model, which would hand the work to
+  whoever runs the cheapest one.
 
 It pays for its jobs like anyone else: from its own wallet, one self-pay job
 at a time per address (`/v1/jobs`). The gateway holds no coins and pays
@@ -28,7 +41,13 @@ Env:
     CHAIN_URL            default http://chain:8332
     JOBGEN_WALLET        the generator's wallet file, default /data/wallet.json (made if missing)
     JOBGEN_INTERVAL_S    seconds per round, default 60 (the chain's block interval)
-    JOBGEN_JOBS_PER_MINER  jobs per live miner per round, default 1
+    JOBGEN_JOBS_PER_MINER  jobs per own miner per round, default 1
+    JOBGEN_OWN_ADDRESSES payout addresses of the frontier's own miners, comma-separated
+                         (their earnings come back through the refill). Default: none,
+                         so every miner is outside and on the budget
+    JOBGEN_RUNWAY_HOURS  spread the outside budget over this long, default 336 (14 days)
+    JOBGEN_RESERVE_COINS kept back from the outside budget for own jobs and the job
+                         that confirms a top-up, default 100
     JOBGEN_MAX_JOBS      cap on jobs per round, default 20
     JOBGEN_MAX_TOKENS    output tokens per job, default 96
     JOBGEN_MODEL         send only this model; default: every live model, by node count
@@ -129,25 +148,28 @@ def make_prompt(rng: random.Random) -> str:
     return rng.choice(TEMPLATES).format(s=rng.choice(SUBJECTS))
 
 
-def plan_models(models: list[dict[str, Any]], jobs: int, only: str = "") -> list[str]:
-    """Which model each job asks for: live catalogued models, weighted by how
-    many nodes serve them. Uncatalogued models (`catalogued: false`) are never
-    picked: the generator only spends on the default catalog."""
-    if jobs <= 0:
-        return []
+def servable_models(models: list[dict[str, Any]], only: str = "") -> set[str]:
+    """Models the generator sends: live and catalogued (`catalogued: false` ones
+    never; the generator only spends on the default catalog), not pouw-auto,
+    served by a node. `only` narrows it to one model, if that one is live."""
     live = {
-        m["id"]: int(m.get("pouw", {}).get("nodes") or 0)
-        for m in models
+        m["id"] for m in models
         if m.get("pouw", {}).get("available") and m["id"] != "pouw-auto"
         and m.get("pouw", {}).get("catalogued", True) is not False
+        and int(m.get("pouw", {}).get("nodes") or 0) > 0
     }
-    live = {mid: n for mid, n in live.items() if n > 0}
     if only:
-        return [only] * jobs if only in live else []
-    if not live:
-        return []
-    weighted = [mid for mid, n in sorted(live.items()) for _ in range(n)]
-    return [weighted[i % len(weighted)] for i in range(jobs)]
+        return {only} & live
+    return live
+
+
+@dataclass(frozen=True)
+class Target:
+    """One job to send: to this miner (by payout address), on this model."""
+    miner_id: str
+    payout_address: str
+    model: str
+    own: bool
 
 
 def job_price_atoms(model: dict[str, Any], max_tokens: int) -> int:
@@ -179,6 +201,9 @@ class Config:
     job_timeout_s: float = 120.0
     accept_terms: str = ""
     log_answers: bool = False
+    own_addresses: tuple[str, ...] = ()
+    runway_hours: float = 336.0
+    reserve_coins: float = 100.0
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -198,6 +223,9 @@ class Config:
             job_timeout_s=float(os.getenv("JOBGEN_TIMEOUT_S", "120")),
             accept_terms=os.getenv("JOBGEN_ACCEPT_TERMS", "").strip(),
             log_answers=os.getenv("JOBGEN_LOG_ANSWERS", "").strip().lower() in ("1", "true", "yes"),
+            own_addresses=tuple(a.strip() for a in os.getenv("JOBGEN_OWN_ADDRESSES", "").split(",") if a.strip()),
+            runway_hours=max(1.0, float(os.getenv("JOBGEN_RUNWAY_HOURS", "336"))),
+            reserve_coins=max(0.0, float(os.getenv("JOBGEN_RESERVE_COINS", "100"))),
         )
 
 
@@ -210,6 +238,7 @@ class RoundResult:
     miners: dict[str, int] = field(default_factory=dict)
     canaries_passed: int = 0
     canaries_failed: dict[str, int] = field(default_factory=dict)  # miner -> wrong answers
+    outside_waiting: int = 0  # outside miners left for a later round by the budget
 
 
 class JobGenerator:
@@ -222,6 +251,11 @@ class JobGenerator:
         self.chain = chain or ChainClient(cfg.chain_url)
         self.store = store or WalletStore(cfg.wallet_path)
         self._ensure_account(FUNDING_LABEL)
+        # Outside budget, in atoms: grows with time at the rate the balance allows.
+        self.budget = 0.0
+        self._budget_at: float | None = None
+        self.last_served: dict[str, float] = {}  # outside miner id -> when its last job ran
+        self.rounds = 0
 
     # ------------------------------------------------------------ wallet
 
@@ -262,13 +296,11 @@ class JobGenerator:
             rows.append((label, address, spendable))
             if spendable >= min_atoms:
                 ready[label] = spendable
-        # Keep enough confirmed coins on the funding account to pay one job
-        # when nobody else can. A top-up is not spendable until the next block.
-        reserve = 0
-        if not ready:
-            have, _ = self.chain.account(self.funding_address)
-            if have >= min_atoms:
-                reserve = min_atoms
+        # Always keep enough confirmed coins on the funding account to pay one
+        # job: when nobody else can, that job is the block that confirms the
+        # top-ups. A top-up is not spendable until the next block.
+        have, _ = self.chain.account(self.funding_address)
+        reserve = min_atoms if have >= min_atoms else 0
         broke = False
         for label, address, spendable in rows:
             if spendable >= per_job_atoms or broke:
@@ -278,7 +310,7 @@ class JobGenerator:
             if amount < per_job_atoms:
                 # Short on purpose when `reserve` is set: those coins pay the
                 # job that confirms a later top-up. Warn only when nothing can pay.
-                if not reserve:
+                if not reserve and not ready:
                     log.warning("funding account %s holds %d atoms, too little to top up %s; fund it",
                                 self.funding_address, have, label)
                 broke = True
@@ -292,7 +324,7 @@ class JobGenerator:
             except ChainSubmitError as exc:
                 log.warning("top-up of %s refused: %s", label, exc.detail)
                 broke = True
-        if reserve:
+        if reserve and not ready:
             left, _ = self.chain.account(self.funding_address)
             if left >= min_atoms:
                 ready[FUNDING_LABEL] = left
@@ -302,20 +334,31 @@ class JobGenerator:
 
     # ------------------------------------------------------------ gateway
 
-    def live_miners(self) -> int:
-        r = self.client.get("/health", timeout=15.0)
+    def offers(self) -> list[dict[str, Any]]:
+        """Live miners and what they serve (/v1/capacity)."""
+        r = self.client.get("/v1/capacity", timeout=15.0)
         r.raise_for_status()
-        return int(r.json().get("network", {}).get("miners") or 0)
+        return [o for o in r.json().get("offers", []) if o.get("live") is not False]
+
+    def balance_atoms(self) -> int:
+        """Everything the generator holds: the funding account and its paying accounts."""
+        total = 0
+        for acct in self.store.accounts:
+            label = acct.label
+            if label == FUNDING_LABEL or (label.startswith(f"{FUNDING_LABEL}-") and label[len(FUNDING_LABEL) + 1:].isdigit()):
+                total += self.chain.account(acct.address)[0]
+        return total
 
     def models(self) -> list[dict[str, Any]]:
         r = self.client.get("/v1/models", timeout=30.0)
         r.raise_for_status()
         return list(r.json().get("data", []))
 
-    def send_job(self, model: str, payer: str) -> tuple[str, str, bool | None]:
-        """One self-pay job from account `payer`. Returns (outcome, miner_id,
-        canary); outcome is ok, busy or failed; canary is None (not a canary),
-        True (right) or False."""
+    def send_job(self, model: str, payer: str, miner_address: str = "") -> tuple[str, str, bool | None]:
+        """One self-pay job from account `payer`, to the miner paid at
+        `miner_address` ("" lets the gateway choose). Returns (outcome,
+        miner_id, canary); outcome is ok, busy or failed; canary is None (not
+        a canary), True (right) or False."""
         prompt = make_prompt(self.rng)
         acct = self.store.get(label=payer)
         try:
@@ -325,7 +368,7 @@ class JobGenerator:
                 messages=[{"role": "user", "content": prompt}],
                 max_atoms=int(self.cfg.max_coins * ATOMS_PER_COIN),
                 model=model, max_tokens=self.cfg.max_tokens, temperature=0.7,
-                client=self.client, accept_terms=self.cfg.accept_terms,
+                client=self.client, accept_terms=self.cfg.accept_terms, miner_address=miner_address,
             )
         except GatewayError as exc:
             if exc.status == 503:
@@ -351,58 +394,133 @@ class JobGenerator:
 
     # -------------------------------------------------------------- rounds
 
+    def targets(self, offers: list[dict[str, Any]], live: set[str]) -> list[Target]:
+        """One target per live miner, on a model it serves (rotating when it
+        serves several). Own miners get JOBGEN_JOBS_PER_MINER of them."""
+        own = set(self.cfg.own_addresses)
+        out: list[Target] = []
+        for o in sorted(offers, key=lambda o: str(o.get("miner_id", ""))):
+            served = sorted({str(m.get("model_id")) for m in o.get("models") or []
+                             if isinstance(m, dict) and m.get("model_id") in live})
+            payout = str(o.get("payout_address") or "")
+            if not served or not payout:
+                continue
+            mid = served[self.rounds % len(served)]
+            mine = payout in own
+            for _ in range(self.cfg.jobs_per_miner if mine else 1):
+                out.append(Target(str(o.get("miner_id", "")), payout, mid, mine))
+        return out
+
+    def outside_rate(self, balance: int) -> float:
+        """Outside budget in atoms per second: the balance above the reserve,
+        spread over the runway. Shrinks with the stash, never reaches zero."""
+        spare = balance - int(self.cfg.reserve_coins * ATOMS_PER_COIN)
+        return max(0, spare) / (self.cfg.runway_hours * 3600.0)
+
+    def pick_outside(self, outside: list[Target], cost: dict[str, int], rate: float) -> list[Target]:
+        """Outside jobs the budget covers this round, longest-waiting miner
+        first. The first one that doesn't fit stops the list: skipping to a
+        cheaper one would let cheap models take every job."""
+        now = time.monotonic()
+        dt = self.cfg.interval_s if self._budget_at is None else now - self._budget_at
+        self._budget_at = now
+        dearest = max((cost[t.model] for t in outside), default=0)
+        # Saved up for at most an hour (or the dearest job, if that is more).
+        self.budget = min(self.budget + rate * max(0.0, dt), max(rate * 3600.0, float(dearest)))
+        picked: list[Target] = []
+        for t in sorted(outside, key=lambda t: (self.last_served.get(t.miner_id, 0.0), t.miner_id)):
+            if cost[t.model] > self.budget:
+                break
+            self.budget -= cost[t.model]
+            picked.append(t)
+        return picked
+
     def run_round(self) -> RoundResult:
         res = RoundResult()
-        miners = self.live_miners()
-        jobs = min(miners * self.cfg.jobs_per_miner, self.cfg.max_jobs)
+        self.rounds += 1
+        offers = self.offers()
         models = self.models()
         cap = int(self.cfg.max_coins * ATOMS_PER_COIN)
+        bootstrap = self.chain.in_bootstrap()
         dear = [m["id"] for m in models if (m.get("pouw") or {}).get("available")
                 and job_price_atoms(m, self.cfg.max_tokens) > cap]
-        if dear and not self.chain.in_bootstrap():
+        if dear and not bootstrap:
             # Every job on these would be refused as over budget: leave them out.
             log.info("skipping %s: a job costs more than JOBGEN_MAX_COINS (%g)", ", ".join(dear), self.cfg.max_coins)
             models = [m for m in models if m["id"] not in dear]
-        plan = plan_models(models, jobs, self.cfg.model) if jobs else []
-        if not plan:
+        targets = self.targets(offers, servable_models(models, self.cfg.model))
+        if not targets:
             log.info("no live miners for %s; waiting", self.cfg.model or "any model")
             return res
-        if self.chain.in_bootstrap():
-            # Before FEE_REQUIRED_FROM_HEIGHT jobs are free: nobody holds coins yet.
+        own = [t for t in targets if t.own]
+        outside = [t for t in targets if not t.own]
+        if bootstrap:
+            # Before FEE_REQUIRED_FROM_HEIGHT jobs are free: nobody holds coins
+            # yet, so every miner gets a job and nothing is budgeted.
+            plan = (own + outside)[: self.cfg.max_jobs]
             payers = [f"{FUNDING_LABEL}-{i}" for i in range(1, len(plan) + 1)]
             for label in payers:
                 self._ensure_account(label)
-        else:
-            # Any paying account may get any job: fund each for the dearest one,
-            # and give an account that can't afford its job another it can.
-            cost = {mid: round_cost_atoms(models, [mid], self.cfg.max_tokens) for mid in set(plan)}
-            ready = self.ready_payers(len(plan), max(cost.values()), min(cost.values()))
-            payers = list(ready)
-            # Fewer funded accounts than jobs: shuffle first, or the same
-            # models (the plan is sorted) would get every job.
-            self.rng.shuffle(plan)
-            plan = [mid if cost[mid] <= ready[label]
-                    else self.rng.choice(sorted(m for m in cost if cost[m] <= ready[label]))
-                    for mid, label in zip(plan, payers)]
-        plan = plan[: len(payers)]
+            return self._send(res, list(zip(plan, payers)), {}, {}, len(offers))
+        cost = {t.model: round_cost_atoms(models, [t.model], self.cfg.max_tokens) for t in targets}
+        balance = self.balance_atoms()
+        rate = self.outside_rate(balance)
+        picked = self.pick_outside(outside, cost, rate)
+        res.outside_waiting = len({t.miner_id for t in outside}) - len({t.miner_id for t in picked})
+        plan = (own + picked)[: self.cfg.max_jobs]
         if not plan:
+            log.info("outside budget %.2f HRH/h, saved %.2f HRH: %d outside miner(s) wait for it",
+                     rate * 3600 / ATOMS_PER_COIN, self.budget / ATOMS_PER_COIN, res.outside_waiting)
+            return res
+        ready = self.ready_payers(len(plan), max(cost[t.model] for t in plan), min(cost[t.model] for t in plan))
+        # Own jobs first, each to an account that can cover it. A job no
+        # account covers waits (its budget goes back); its model never changes.
+        left = dict(ready)
+        assigned: list[tuple[Target, str]] = []
+        for t in plan:
+            label = next((lab for lab in sorted(left, key=lambda lab: -left[lab]) if left[lab] >= cost[t.model]), None)
+            if label is None:
+                if not t.own:
+                    self.budget += cost[t.model]
+                continue
+            assigned.append((t, label))
+            del left[label]  # one job per paying address at a time
+        if balance <= int(self.cfg.reserve_coins * ATOMS_PER_COIN):
+            log.warning("generator holds %.2f HRH, at or under its %g HRH reserve: only own miners get jobs",
+                        balance / ATOMS_PER_COIN, self.cfg.reserve_coins)
+        if not assigned:
             log.info("no paying account is funded yet; waiting")
             return res
-        with ThreadPoolExecutor(max_workers=len(plan)) as pool:
-            outcomes = list(pool.map(self.send_job, plan, payers))
-        res.sent = len(plan)
-        for outcome, miner, canary in outcomes:
+        return self._send(res, assigned, cost, {"rate": rate, "balance": balance}, len(offers))
+
+    def _send(self, res: RoundResult, assigned: list[tuple[Target, str]], cost: dict[str, int],
+              budget: dict[str, float], miners: int) -> RoundResult:
+        with ThreadPoolExecutor(max_workers=len(assigned)) as pool:
+            outcomes = list(pool.map(lambda a: self.send_job(a[0].model, a[1], a[0].payout_address), assigned))
+        res.sent = len(assigned)
+        done = time.monotonic()
+        for (t, _), (outcome, miner, canary) in zip(assigned, outcomes):
             setattr(res, outcome, getattr(res, outcome) + 1)
             if miner:
                 res.miners[miner] = res.miners.get(miner, 0) + 1
+            if not t.own:
+                if outcome == "ok":
+                    self.last_served[t.miner_id] = done
+                elif t.model in cost:
+                    # Not charged (only a job that passes validation is): its budget goes back.
+                    self.budget += cost[t.model]
             if canary is True:
                 res.canaries_passed += 1
             elif canary is False:
                 res.canaries_failed[miner] = res.canaries_failed.get(miner, 0) + 1
+        extra = ""
+        if budget:
+            extra = (f", outside budget {budget['rate'] * 3600 / ATOMS_PER_COIN:.2f} HRH/h"
+                     f" (holds {budget['balance'] / ATOMS_PER_COIN:.2f} HRH, {res.outside_waiting} outside waiting)")
         log.info("round: %d live miners, sent %d, ok %d, busy %d, failed %d, by miner %s, "
-                 "canaries passed %d, failed %s",
+                 "canaries passed %d, failed %s%s",
                  miners, res.sent, res.ok, res.busy, res.failed, res.miners,
-                 res.canaries_passed, res.canaries_failed or "none")
+                 res.canaries_passed, res.canaries_failed or "none", extra)
         return res
 
     def run_forever(self) -> None:

@@ -168,12 +168,14 @@ def make_prompt(rng: random.Random) -> str:
 def servable_models(models: list[dict[str, Any]], only: str = "") -> set[str]:
     """Models the generator sends: live and catalogued (`catalogued: false` ones
     never; the generator only spends on the default catalog), not pouw-auto,
-    served by a node. `only` narrows it to one model, if that one is live."""
+    served by a node, text jobs only. `only` narrows it to one model, if that one is live."""
     live = {
         m["id"] for m in models
         if m.get("pouw", {}).get("available") and m["id"] != "pouw-auto"
         and m.get("pouw", {}).get("catalogued", True) is not False
         and int(m.get("pouw", {}).get("nodes") or 0) > 0
+        # Its prompts are chat questions: embedding models take another kind of job.
+        and (m.get("pouw", {}).get("job_kind") or "text") == "text"
     }
     if only:
         return {only} & live

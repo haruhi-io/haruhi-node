@@ -93,6 +93,9 @@ class ServableTests(unittest.TestCase):
         ft = model("sha256:" + "ab" * 32, 5)
         ft["pouw"]["catalogued"] = False
         self.assertEqual(servable_models([ft, model("live", 1)]), {"live"})
+        embed = model("embedder", 1)
+        embed["pouw"]["job_kind"] = "embed"
+        self.assertEqual(servable_models([embed, model("live", 1)]), {"live"})
         self.assertEqual(servable_models([ft], only=ft["id"]), set())
 
     def test_pinned_model_only_when_live(self) -> None:

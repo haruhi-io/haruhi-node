@@ -202,6 +202,31 @@ services:
     depends_on: [gateway]
     profiles: ["miner8b"]
 
+  # Embeddings (nomic-embed-text-v1.5, docs/BUILDERS.md): its own node key,
+  # paid to the same address as miner8b. Small: ~0.3 GB RAM, a few threads.
+  # VALIDATE=0: the payout key judges from the second node (deploy/node).
+  minerembed:
+    build:
+      context: ../..
+      dockerfile: deploy/Dockerfile.miner
+    image: ${MINER_IMAGE:-haruhi-miner:local}
+    restart: unless-stopped
+    environment:
+      HARUHI_PASSPHRASE_FILE: ${HARUHI_PASSPHRASE_FILE:-}
+      GATEWAY_URL: http://gateway:8080
+      MINER_ADDRESS: ${MINER8B_ADDRESS:-}
+      MINER_AUTH: ${MINEREMBED_AUTH:-}   # `python -m wallet authorize-miner --node-key <printed at start>`
+      VALIDATE: "0"
+      MODEL_ID: nomic-embed-text-v1.5
+      N_PARALLEL: "2"
+      N_THREADS: ${MINEREMBED_THREADS:-4}
+      CHAIN_URL: http://chain:8332
+      DASHBOARD_PORT: "8768"
+    ports: ["127.0.0.1:8768:8768"]
+    volumes: [minerembed-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
+    depends_on: [gateway]
+    profiles: ["minerembed"]
+
   # gpt-oss-120b (mixture of experts, ~5B active of 117B): ~14 tok/s alone on
   # the P620, ~70 GB RAM. 12 threads next to miner8b's 12: measured best split.
   # Busy at the same time, each runs ~40% slower (shared memory bandwidth).
@@ -288,7 +313,9 @@ services:
       FAUCET_POW_BITS: ${FAUCET_POW_BITS:-18}
       FAUCET_SECRET: ${FAUCET_SECRET:-}   # signs challenges; set it so a restart keeps them valid
       FAUCET_IP_HEADER: X-Haruhi-Client-IP   # set by routes.caddy from the IP Caddy trusts
-    volumes: [faucet-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
+    # The node image has no faucet code (the public node repo doesn't carry it): mount it.
+    volumes: [faucet-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro",
+              "../../faucet:/app/faucet:ro"]
     depends_on: [chain]
     profiles: ["faucet"]  # on via COMPOSE_PROFILES=...,faucet in .env
 
@@ -341,3 +368,4 @@ volumes:
   tracker-data:
   miner8b-data:
   miner120b-data:
+  minerembed-data:

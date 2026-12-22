@@ -137,14 +137,18 @@ def _coins(atoms: int) -> float:
     return atoms / ATOMS_PER_COIN
 
 
+# A named client: the public gateway's edge refuses Python's default user agent.
+_UA = {"User-Agent": "haruhi-wallet"}
+
+
 def _get(url: str) -> dict[str, Any]:
-    with urllib.request.urlopen(url, timeout=20) as resp:
+    with urllib.request.urlopen(urllib.request.Request(url, headers=_UA), timeout=20) as resp:
         return json.load(resp)
 
 
 def _post(url: str, payload: dict[str, Any]) -> dict[str, Any]:
     body = json.dumps(payload).encode()
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json", **_UA})
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
             return json.load(resp)

@@ -32,7 +32,9 @@ def main(argv: list[str]) -> int:
         print(__doc__.strip(), file=sys.stderr)
         return 2
     url = argv[1].rstrip("/") + "/consensus"
-    with urllib.request.urlopen(url, timeout=20) as r:  # noqa: S310 - URL given by the operator
+    # A named client: the public gateway's edge refuses Python's default user agent.
+    req = urllib.request.Request(url, headers={"User-Agent": "haruhi-consensus-env"})
+    with urllib.request.urlopen(req, timeout=20) as r:  # noqa: S310 - URL given by the operator
         body = json.load(r)
     sys.stdout.write(render(body))
     return 0

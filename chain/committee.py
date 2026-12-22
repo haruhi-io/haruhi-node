@@ -646,6 +646,8 @@ def normalize_dispute(d: Any) -> dict[str, Any]:
     if not isinstance(d, dict):
         raise ValueError("a dispute is an object")
     kind = d.get("kind")
+    if kind == "double_seal":
+        return normalize_double_seal(d)
     out: dict[str, Any] = {"kind": kind, "job_height": _int(d.get("job_height"), 1),
                            "job_id": _text(d.get("job_id"))}
     if kind in ("audit", "spot"):
@@ -670,10 +672,45 @@ def normalize_dispute(d: Any) -> dict[str, Any]:
     return out
 
 
+MAX_HEADER_BYTES = 32_768  # a header's sealer fields, registration included, are about 15 kB
+
+
+def _header(h: Any) -> dict[str, Any]:
+    """A block without its bodies: what its hash commits to, and the sealer's signature."""
+    import json as _json
+
+    if not isinstance(h, dict):
+        raise ValueError("a header is an object")
+    salt = h.get("salt", "")
+    if salt != "":
+        salt = _hex(salt, 32)
+    sealer = h.get("sealer")
+    if not isinstance(sealer, dict) or len(_json.dumps(sealer)) > MAX_HEADER_BYTES:
+        raise ValueError("a header carries its sealer fields")
+    if not isinstance(sealer.get("address"), str):
+        raise ValueError("a header's sealer names an address")
+    return {"height": _int(h.get("height"), 1), "prev": _hex(h.get("prev"), 64), "time": _int(h.get("time")),
+            "work_root": _hex(h.get("work_root"), 64), "tx_root": _hex(h.get("tx_root"), 64), "salt": salt,
+            "sealer": sealer, "sealer_sig": _hex(h.get("sealer_sig"), SIGNATURE_HEX)}
+
+
+def normalize_double_seal(d: dict[str, Any]) -> dict[str, Any]:
+    """Two blocks one sealer signed at one height (chain/sealers.py). `job_height`
+    is that height, so the dispute window and ids work as for other kinds."""
+    headers = d.get("headers")
+    if not isinstance(headers, list) or len(headers) != 2:
+        raise ValueError("a double seal names exactly two headers")
+    import json as _json
+
+    hs = sorted((_header(h) for h in headers), key=lambda h: _json.dumps(h, sort_keys=True))
+    return {"kind": "double_seal", "job_height": hs[0]["height"], "job_id": "",
+            "address": _text(d.get("address")), "headers": hs}
+
+
 def dispute_id(d: dict[str, Any]) -> str:
-    """One dispute of each kind per job (and per validator, for double votes).
-    `d` must be normalized."""
-    who = d["validator_pubkey"] if d["kind"] == "double_vote" else ""
+    """One dispute of each kind per job (and per validator, for double votes;
+    per sealer address and height, for double seals). `d` must be normalized."""
+    who = {"double_vote": d.get("validator_pubkey"), "double_seal": d.get("address")}.get(d["kind"]) or ""
     return hashlib.sha256(f"{d['kind']}|{d['job_height']}|{d['job_id']}|{who}".encode()).hexdigest()
 
 

@@ -57,6 +57,9 @@ from chain.sealers import (
     rank_of,
     ranking_pool,
     sealer_digest,
+    header_of,
+    SEALER_BAN_BLOCKS,
+    verify_double_seal,
 )
 from chain.committee import (
     DISPUTE_WINDOW_BLOCKS,
@@ -647,7 +650,7 @@ def _apply_reveal_locked(r: dict[str, Any], height: int) -> None:
 
 def _apply_dispute_locked(d: dict[str, Any], height: int) -> None:
     """Slash the validators a settled dispute names (already verified)."""
-    percent = 100 if d["kind"] == "double_vote" else SLASH_PERCENT
+    percent = 100 if d["kind"] in ("double_vote", "double_seal") else SLASH_PERCENT
     taken = _slash_locked(d.get("slashed") or [], percent, height)
     reward = taken // 2 if d["kind"] in ("audit", "spot") else 0  # the rest is burned
     if reward:
@@ -860,6 +863,8 @@ def _check_dispute(d: dict[str, Any], height: int, chain: list[dict[str, Any]] |
     vw = vwindow or _vwindow
     try:
         d = normalize_dispute(d)
+        if d["kind"] == "double_seal":
+            return _check_double_seal(d, height, disputed, chain, vw)
         if height < max(VALIDATOR_BOND_FROM_HEIGHT, SIGNED_WORK_FROM_HEIGHT):
             return "disputes are not active yet", []
         jh = d["job_height"]
@@ -901,6 +906,63 @@ def _check_dispute(d: dict[str, Any], height: int, chain: list[dict[str, Any]] |
         return verify_audit(d, entry, panel)
     except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError) as exc:
         return f"malformed dispute: {exc}", []
+
+
+def _header_hash(h: dict[str, Any]) -> str:
+    return _block_hash(h["height"], h["prev"], h["work_root"], h["tx_root"], h["time"], h["salt"],
+                       sealer_digest(h["sealer"]))
+
+
+def _check_double_seal(d: dict[str, Any], height: int, disputed: set[str] | None = None,
+                       chain: list[dict[str, Any]] | None = None,
+                       vwindow: ValidatorWindow | None = None) -> tuple[str, list[str]]:
+    """(error, [address]) for a double-seal dispute settled in block `height`
+    (`d` normalized). Active with the sealer rules, bonds or not: the ban works
+    without a deposit, and a deposit, once there is one, is burned."""
+    jh = d["job_height"]
+    if jh < max(2, SEALERS_FROM_HEIGHT) or not jh < height or height - jh > DISPUTE_WINDOW_BLOCKS:
+        return "the offence is not a sealed height within the dispute window", []
+    if dispute_id(d) in (_disputed if disputed is None else disputed):
+        return "already disputed", []
+    # Both must be children of this chain's block below them. A reset keeps
+    # genesis and the sealer keys: without this, a block from the old chain
+    # and one from the new would "prove" a double seal by an honest sealer.
+    chain = _blocks if chain is None else chain
+    if not 1 <= jh - 1 < len(chain) or any(h["prev"] != chain[jh - 1]["hash"] for h in d["headers"]):
+        return "both blocks must follow this chain's block below them", []
+    return verify_double_seal(d, _header_hash, (vwindow or _vwindow).sealers)
+
+
+def double_seal_evidence(a: dict[str, Any], b: dict[str, Any], prev_a: str, prev_b: str) -> dict[str, Any] | None:
+    """A double-seal dispute from two blocks at one height, if one sealer
+    signed both (the chain checks each under the key in force for it)."""
+    sa, sb = a.get("sealer"), b.get("sealer")
+    if not (isinstance(sa, dict) and isinstance(sb, dict)) or a.get("hash") == b.get("hash"):
+        return None
+    if a.get("height") != b.get("height") or sa.get("address") != sb.get("address"):
+        return None
+    return {"kind": "double_seal", "address": sa["address"],
+            "headers": [header_of(a, prev_a, tx_root(a.get("tx") or [])),
+                        header_of(b, prev_b, tx_root(b.get("tx") or []))]}
+
+
+def _file_double_seal_locked(a: dict[str, Any], b: dict[str, Any], prev_a: str, prev_b: str) -> bool:
+    """Queue the dispute if `a` and `b` prove a double seal. Best effort."""
+    try:
+        d = double_seal_evidence(a, b, prev_a, prev_b)
+        if d is None:
+            return False
+        err, _ = _check_dispute(d, _blocks[-1]["height"] + 1)
+        if err:
+            return False
+        d = normalize_dispute(d)
+        if dispute_id(d) in _dispute_pool:
+            return False
+        _dispute_pool[dispute_id(d)] = d
+        print(f"[chain] {d['address']} sealed two blocks at height {d['job_height']}: dispute queued")
+        return True
+    except Exception:  # noqa: BLE001 - evidence is a bonus; never break a sync over it
+        return False
 
 
 def _check_signed_entry(e: dict[str, Any], height: int, vwindow: ValidatorWindow | None = None) -> str:
@@ -1585,7 +1647,7 @@ _COMMITTEE_SETTINGS = {
 }
 # Sealer rules (chain/sealers.py), read from that module.
 _SEALER_SETTINGS = ("SEALERS_FROM_HEIGHT", "SEAL_BACKOFF_S", "ANCHOR_DELAY_BLOCKS", "RANK_REORG_BLOCKS",
-                    "SEAL_ROTATE_AFTER_BLOCKS")
+                    "SEAL_ROTATE_AFTER_BLOCKS", "SEALER_BAN_BLOCKS")
 _CONSENSUS_RAW = ("BOOTSTRAP_VALIDATORS", "FOUNDER_ADDRESSES")
 CONSENSUS_NOT_COMPARED = ("CHECKPOINTS",)
 
@@ -2212,6 +2274,11 @@ SEAL_CHAIN_LENGTH = int(os.getenv("SEAL_CHAIN_LENGTH", "100000"))  # reveals per
 _sealer_id: tuple[Any, dict[str, tuple[str, str]]] | None = None
 _sealer_loaded = False
 _SEAL_CHAIN_STEP = 1024  # hash-chain values kept: one in this many
+# The highest height this node signed for each address, and which chain that
+# was on (the hash of its block 1), so it never signs two blocks at one height,
+# even after a reorg or a restart: that would be slashed (a double seal).
+# Kept next to the sealer wallet. A guard from another chain (before a reset) is ignored.
+_seal_guard: dict[str, Any] = {"chain": "", "heights": {}}
 _seal_chain_cache: dict[tuple[str, int, int], list[str]] = {}
 
 
@@ -2225,6 +2292,36 @@ def set_sealer_identity(keypair: Any, auths: dict[str, tuple[str, str]] | None =
     table.update(auths or {})
     _sealer_id, _sealer_loaded = (keypair, table), True
     _seal_chain_cache.clear()
+    _seal_guard.update(chain="", heights={})
+    if SEALER_WALLET:
+        try:
+            saved = json.loads(Path(_guard_path()).read_text())
+            _seal_guard.update(chain=str(saved.get("chain", "")), heights=dict(saved.get("heights") or {}))
+        except (OSError, ValueError, AttributeError):
+            pass
+
+
+def _guard_path() -> str:
+    return SEALER_WALLET + ".signed.json"
+
+
+def _signed_before_locked(address: str, height: int) -> bool:
+    """Whether this node already signed a block at `height` (or above) for `address` on this chain."""
+    chain_id = _blocks[1]["hash"] if len(_blocks) > 1 else ""
+    if _seal_guard["chain"] != chain_id:
+        return False  # a guard from another chain (a reset), or from before this chain had a block 1
+    return int(_seal_guard["heights"].get(address, 0)) >= height
+
+
+def _note_signed_locked(address: str, height: int, block_hash: str) -> None:
+    chain_id = _blocks[1]["hash"] if len(_blocks) > 1 else block_hash  # block 1 is this one
+    if _seal_guard["chain"] != chain_id:
+        _seal_guard.update(chain=chain_id, heights={})
+    _seal_guard["heights"][address] = max(height, int(_seal_guard["heights"].get(address, 0)))
+    if SEALER_WALLET:
+        tmp = _guard_path() + ".tmp"
+        Path(tmp).write_text(json.dumps(_seal_guard))
+        os.replace(tmp, _guard_path())
 
 
 def _sealer_identity() -> tuple[Any, dict[str, tuple[str, str]]] | None:
@@ -2281,6 +2378,8 @@ def _sealer_plan_locked(height: int, prev: dict[str, Any], t: int) -> dict[str, 
     for rank, address in ranked:  # best rank first: its slot opens first
         if t < int(prev["time"]) + BLOCK_INTERVAL_S + rank * SEAL_BACKOFF_S:
             return None
+        if _signed_before_locked(address, height):
+            continue  # signed this height already (then a reorg): never sign it twice
         sealer = _sealer_fields_locked(key, auths, address, rank, height, prev_seed)
         if sealer is not None:
             return {"sealer": sealer, "key": key}
@@ -2414,6 +2513,7 @@ def seal_block(now: float | None = None) -> dict[str, Any] | None:
             block["salt"] = salt
         if sealer:
             block["sealer"] = sealer
+            _note_signed_locked(sealer["address"], height, bhash)  # durable before the signature exists
             block["sealer_sig"] = sign_with(plan["key"], seal_message(bhash))[1]
         _append_block_log(block)  # durable before it counts
         _blocks.append(block)
@@ -2534,6 +2634,7 @@ def _block_summary(b: dict[str, Any]) -> dict[str, Any]:
         "models": sorted({e.get("model_id", "") for e in work} - {""}),
         "reward_atoms": int(coinbase.get("value_atoms", 0)) if coinbase else 0,
         "sealer_rank": (b.get("sealer") or {}).get("rank") if isinstance(b.get("sealer"), dict) else None,
+        "sealer_address": (b.get("sealer") or {}).get("address") if isinstance(b.get("sealer"), dict) else None,
     }
 
 
@@ -3306,6 +3407,10 @@ def _sync_from(peer_url: str, http: Any = None, upstream: bool = False) -> dict[
         extends = common == local_height and longer
         tie_to_upstream = upstream and longer and remote_work == local_work
         theirs, ours = _first_rank(remote, common), _first_rank(_blocks, common)
+        if theirs[0] == ours[0] != float("inf") and len(remote) > common + 1:
+            # One sealer, two blocks at one height: queue the evidence (phase 4).
+            _file_double_seal_locked(_blocks[common + 1], remote[common + 1],
+                                     _blocks[common]["hash"], remote[common]["hash"])
         better_rank = (remote_work == local_work and common < local_height and len(remote) > common + 1
                        and local_height - common <= RANK_REORG_BLOCKS
                        and ours[0] != float("inf") and theirs < ours)
@@ -3620,7 +3725,24 @@ def _rank_fork_wins(url: str, http: Any = None) -> bool:
         if not joined or not 1 <= h <= _blocks[-1]["height"]:
             return False
         rank, ours = split.get("sealer_rank"), _first_rank(_blocks, h - 1)
-        return isinstance(rank, int) and ours[0] != float("inf") and (float(rank), str(split.get("hash"))) < ours
+        if not isinstance(rank, int) or ours[0] == float("inf"):
+            return False
+        mine = _blocks[h].get("sealer") or {}
+        tried = (url, str(mine.get("address")), h, str(split.get("hash")))
+        if float(rank) == ours[0] and split.get("sealer_address") == mine.get("address") \
+                and not _seal_disputed_locked(mine.get("address"), h) and tried not in _evidence_tried:
+            _evidence_tried.add(tried)  # once: a peer can't make us fetch its chain every round
+            return True  # the same sealer twice: fetch it, to file the evidence
+        return (float(rank), str(split.get("hash"))) < ours
+
+
+_evidence_tried: set[tuple[str, str, int, str]] = set()
+
+
+def _seal_disputed_locked(address: Any, height: int) -> bool:
+    """Whether a double-seal dispute for (`address`, `height`) is on chain or queued."""
+    did = dispute_id({"kind": "double_seal", "job_height": height, "job_id": "", "address": address})
+    return did in _disputed or did in _dispute_pool
 
 
 def _peer_loop() -> None:

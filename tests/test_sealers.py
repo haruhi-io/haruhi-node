@@ -249,6 +249,16 @@ class RegistrationTests(RuleTests):
     def test_the_epoch_must_go_up(self) -> None:
         self.assertTrue(self.refused(self.again(reveal=self.last["sealer"]["reveal"], epoch_step=0)))
 
+    def test_a_replaced_key_cannot_register_again(self) -> None:
+        a = self.last["sealer"]["address"]
+        vw = chain_node.ValidatorWindow()
+        for blk in self.good[:-1]:  # the window as of the block before the last
+            vw.push_block(blk)
+        block = self.again(reveal=self.last["sealer"]["reveal"])
+        self.assertEqual(sealers.check_sealer(block, self.prev, vw, INTERVAL), "")
+        vw.sealers.keys[a] = [(0, self.key.public_key_hex), (1, "a-newer-key")]  # ours was replaced
+        self.assertIn("replaced", sealers.check_sealer(block, self.prev, vw, INTERVAL))
+
     def test_an_old_registration_can_be_replaced_without_its_reveal(self) -> None:
         with mock.patch.object(sealers, "SEAL_ROTATE_AFTER_BLOCKS", 1):
             self.assertFalse(self.refused(self.again()))
@@ -307,6 +317,7 @@ class ForkChoiceTests(_Env):
         for wait in (0, 1):  # the same sealer, twice: different times, so different hashes
             chain_node._blocks[:] = common
             chain_node._rebuild_state_locked()
+            chain_node._seal_guard["heights"].clear()  # a misbehaving sealer has no guard
             self.seal(wait=wait)
             blocks.append(list(chain_node._blocks))
         low, high = sorted(blocks, key=lambda c: c[-1]["hash"])
@@ -346,7 +357,8 @@ class ForkChoiceTests(_Env):
 class SettingsTests(_Env):
     def test_sealer_rules_are_compared_consensus_settings(self) -> None:
         mine = chain_node.consensus_settings()
-        for name in ("SEALERS_FROM_HEIGHT", "SEAL_BACKOFF_S", "ANCHOR_DELAY_BLOCKS", "RANK_REORG_BLOCKS"):
+        for name in ("SEALERS_FROM_HEIGHT", "SEAL_BACKOFF_S", "ANCHOR_DELAY_BLOCKS", "RANK_REORG_BLOCKS",
+                     "SEAL_ROTATE_AFTER_BLOCKS", "SEALER_BAN_BLOCKS"):
             self.assertIn(name, mine)
 
     def test_the_wallet_prints_a_working_authorisation(self) -> None:

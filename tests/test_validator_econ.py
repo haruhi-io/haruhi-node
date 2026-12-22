@@ -497,6 +497,8 @@ class SyncSafetyTests(_ChainEnv):
         super().setUp()
         chain_node.FEE_REQUIRED_FROM_HEIGHT = 10**9
         self.patches: list = []
+        # The forks here carry unsigned work: let fork choice weigh it from height 0.
+        self.patch("_fork_work_from", lambda: 0)
 
     def tearDown(self) -> None:
         for p in self.patches:

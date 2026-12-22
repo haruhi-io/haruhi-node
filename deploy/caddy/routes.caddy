@@ -14,7 +14,7 @@ request_body {
 # never be public.
 @chain_read {
 	method GET
-	path /chain/health /chain/blocks /chain/block/* /chain/tx/* /chain/wallet/* /chain/htlc /chain/htlc/* /chain/work/pending /chain/work/committee /chain/work/pool /chain/work/judging /chain/consensus /chain/supply /chain/work/audit_committee /chain/work/job/* /chain/bond/*
+	path /chain/health /chain/blocks /chain/blocks/after /chain/block/* /chain/tx/* /chain/wallet/* /chain/htlc /chain/htlc/* /chain/work/pending /chain/work/committee /chain/work/pool /chain/work/judging /chain/consensus /chain/supply /chain/work/audit_committee /chain/work/job/* /chain/bond/*
 }
 @chain_send {
 	method POST

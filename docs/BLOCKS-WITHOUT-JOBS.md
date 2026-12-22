@@ -55,6 +55,10 @@ upstream, in `_sync_from`):
   re-synced, log tail lost), refusing would strand the follower. Past
   `MAX_REORG_BLOCKS`, it would be stranded for good. A lighter chain is
   never taken, from anyone.
+- Work counts only from `SIGNED_WORK_FROM_HEIGHT` on. Before it, a job's
+  work units are the gateway's word and nothing checks them, so a made-up
+  entry could claim any amount. There, only a chain that extends ours is
+  taken.
 - The reorg limit (`MAX_REORG_BLOCKS`) and checkpoints apply as before.
 
 **Node policy** (each operator's choice, not consensus):
@@ -136,9 +140,10 @@ Finality after `MAX_REORG_BLOCKS` confirmations still applies.
 At one block a minute, a chain passes the 10,000 blocks `/blocks` serves per
 request within a week. A peer sync read only one page and then refused the
 chain, because its first block wasn't genesis. Sync now pages back with
-`before` until it reaches genesis. A follower still re-checks the whole
-chain each time it adopts, as before ([FULL-NODE.md](FULL-NODE.md) "Limits
-today").
+`before` until it reaches genesis. Since 2026-12-22 a node that only fell
+behind fetches just the new blocks (`/blocks/after`) and checks them against
+its own state. Only a fork needs the whole chain ([FULL-NODE.md](FULL-NODE.md)
+"Limits today").
 
 ## What else changed
 

@@ -14,6 +14,7 @@ import secrets
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from chain import node as chain_node
 from chain.burn_floor import WorkWindow
@@ -210,15 +211,23 @@ class EconomicsTests(_Env):
 class _Peer:
     """A node seen over HTTP: /health and /blocks with `limit` and `before`."""
 
-    def __init__(self, blocks: list[dict]) -> None:
+    def __init__(self, blocks: list[dict], incremental: bool = False) -> None:
         self.blocks = blocks
-        self.pages = 0
+        self.pages = 0  # full-chain pages served
+        self.after_calls = 0
+        self.incremental = incremental  # serves /blocks/after
 
     def get(self, url: str, params=None, timeout=None) -> _Resp:
         if url.endswith("/health"):
             work = WorkWindow(10, self.blocks[1:])
             return _Resp({"height": self.blocks[-1]["height"], "bestblockhash": self.blocks[-1]["hash"],
                           "chain_work": work.total_work})
+        if url.endswith("/blocks/after") and self.incremental:
+            self.after_calls += 1
+            h, x = int(params["height"]), params["hash"]
+            if not (0 <= h < len(self.blocks) and self.blocks[h]["hash"] == x):
+                return _Resp({"found": False})
+            return _Resp({"found": True, "blocks": self.blocks[h + 1:h + 1 + int(params["limit"])]})
         if url.endswith("/blocks"):
             self.pages += 1
             params = params or {}
@@ -229,7 +238,16 @@ class _Peer:
 
 
 class ForkChoiceTests(_Env):
-    """Two histories from one common block 1: whichever is built second is `remote`."""
+    """Two histories from one common block 1: whichever is built second is `remote`.
+
+    The work here is unsigned, so fork choice is told to weigh it from height 0
+    (on a real chain it counts from SIGNED_WORK_FROM_HEIGHT)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.object(chain_node, "_fork_work_from", lambda: 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def fork(self, build_local, build_remote) -> tuple[list[dict], list[dict]]:
         self.worked()
@@ -353,6 +371,21 @@ class ForkChoiceTests(_Env):
             chain_node._sync_from("http://peer", _Peer(bad))
         self.assertEqual(cm.exception.status_code, 400)
 
+    def test_unsigned_work_carries_no_weight(self) -> None:
+        """Before signed work, a job's units are unchecked: a made-up block
+        claiming a huge amount must not outweigh anything."""
+        local, remote = self.fork(lambda: (self.send(5_000, 0), empty(), empty()),
+                                  lambda: self.worked(self.bob, units=10**9))
+        with mock.patch.object(chain_node, "_fork_work_from", lambda: 10**12):
+            self.assertFalse(chain_node._sync_from("http://peer", _Peer(remote))["synced"])
+            self.assertEqual(chain_node._blocks[-1]["hash"], local[-1]["hash"])
+            more = list(chain_node._blocks)
+            empty()
+            longer = list(chain_node._blocks)
+            chain_node._blocks[:] = more
+            chain_node._rebuild_state_locked()
+            self.assertTrue(chain_node._sync_from("http://peer", _Peer(longer))["synced"])  # extending still works
+
     def test_health_publishes_work(self) -> None:
         self.worked(units=30)
         empty()
@@ -362,3 +395,104 @@ class ForkChoiceTests(_Env):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IncrementalSyncTests(ForkChoiceTests.__bases__[0]):
+    """/blocks/after: a node that only falls behind fetches and checks just the new blocks."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.object(chain_node, "_fork_work_from", lambda: 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def ahead(self, build) -> tuple[list[dict], list[dict]]:
+        """(our chain, a peer's chain that adds `build()` on top of it)."""
+        self.worked()
+        ours = list(chain_node._blocks)
+        build()
+        theirs = list(chain_node._blocks)
+        chain_node._blocks[:] = ours
+        chain_node._rebuild_state_locked()
+        return ours, theirs
+
+    def state(self) -> tuple:
+        return (dict(chain_node._balances), dict(chain_node._nonces), chain_node._work_window.work_height,
+                chain_node._work_window.total_work, chain_node.median_work(),
+                sorted(chain_node.validator.seen_job_ids))
+
+    def test_only_the_new_blocks_are_fetched_and_the_state_matches_a_rebuild(self) -> None:
+        _, theirs = self.ahead(lambda: (self.send(5_000, 0), empty(), self.worked(self.bob), empty()))
+        peer = _Peer(theirs, incremental=True)
+        done = chain_node._sync_from("http://peer", peer)
+        self.assertTrue(done["synced"] and done["incremental"])
+        self.assertEqual((done["added"], peer.pages), (3, 0))  # no full-chain page fetched
+        self.assertEqual(chain_node._blocks[-1]["hash"], theirs[-1]["hash"])
+        live = self.state()
+        chain_node._rebuild_state_locked()
+        self.assertEqual(self.state(), live)
+        self.assertEqual(chain_node._balances[self.bob], reward_atoms(2) + 5_000)
+
+    def test_a_transfer_the_new_blocks_hold_leaves_the_mempool(self) -> None:
+        tx = build_signed_transfer(keypair=self.store.keypair("alice"), from_address=self.alice,
+                                   to_address=self.bob, atoms=5_000, nonce=0, fee_atoms=1000)
+        _, theirs = self.ahead(lambda: (chain_node.tx_send(tx), empty()))
+        chain_node.tx_send(tx)  # it reached us too, still waiting here
+        self.assertIn(tx.txid, chain_node._mempool)
+        self.assertTrue(chain_node._sync_from("http://peer", _Peer(theirs, incremental=True))["synced"])
+        self.assertNotIn(tx.txid, chain_node._mempool)
+        empty()  # and the next block doesn't try to spend the nonce again
+        self.assertEqual(chain_node._balances[self.bob], 5_000)
+
+    def test_a_bad_new_block_changes_nothing(self) -> None:
+        ours, theirs = self.ahead(lambda: (empty(), self.worked(self.bob)))
+        theirs = copy.deepcopy(theirs)
+        theirs[-1]["tx"][0]["value_atoms"] += 1  # mints one atom too many
+        before = self.state()
+        with self.assertRaises(chain_node.HTTPException) as cm:
+            chain_node._sync_from("http://peer", _Peer(theirs, incremental=True))
+        self.assertEqual(cm.exception.status_code, 400)
+        self.assertEqual(chain_node._blocks[-1]["hash"], ours[-1]["hash"])
+        self.assertEqual(self.state(), before)
+
+    def test_pages_of_new_blocks(self) -> None:
+        _, theirs = self.ahead(lambda: [empty() for _ in range(12)])
+        chain_node.MAX_BLOCKS_PER_REQUEST = 5
+        peer = _Peer(theirs, incremental=True)
+        done = chain_node._sync_from("http://peer", peer)
+        self.assertEqual((done["added"], peer.after_calls, peer.pages), (12, 3, 0))  # 5 + 5 + 2
+        self.assertEqual(chain_node._blocks[-1]["hash"], theirs[-1]["hash"])
+
+    def test_a_fork_falls_back_to_the_full_sync(self) -> None:
+        self.worked()
+        common = list(chain_node._blocks)
+        self.worked(self.bob)
+        theirs = list(chain_node._blocks)
+        chain_node._blocks[:] = common
+        chain_node._rebuild_state_locked()
+        self.send(5_000, 0)
+        empty()  # ours: no work since the split; theirs has some
+        peer = _Peer(theirs, incremental=True)
+        done = chain_node._sync_from("http://peer", peer)
+        self.assertTrue(done["synced"])
+        self.assertNotIn("incremental", done)
+        self.assertGreater(peer.pages, 0)
+        self.assertEqual(chain_node._blocks[-1]["hash"], theirs[-1]["hash"])
+
+    def test_served_route(self) -> None:
+        self.worked()
+        empty()
+        tip = chain_node._blocks[1]
+        got = chain_node.blocks_after(height=1, hash=tip["hash"], limit=10)
+        self.assertEqual((got["found"], [b["height"] for b in got["blocks"]]), (True, [2]))
+        self.assertFalse(chain_node.blocks_after(height=1, hash="00" * 32)["found"])
+        self.assertFalse(chain_node.blocks_after(height=99, hash=tip["hash"])["found"])
+
+    def test_the_log_holds_the_new_blocks(self) -> None:
+        _, theirs = self.ahead(lambda: [empty() for _ in range(3)])
+        log = Path(self.tmp.name) / "chain.jsonl"
+        chain_node._rewrite_log_locked(log)
+        with mock.patch.object(chain_node, "CHAIN_DATA", str(log)):
+            chain_node._sync_from("http://peer", _Peer(theirs, incremental=True))
+            _reset()
+            self.assertEqual(chain_node.load_chain(log)["height"], theirs[-1]["height"])

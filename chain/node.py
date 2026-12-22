@@ -2287,6 +2287,23 @@ def list_blocks(limit: int = 20, before: int | None = None, summary: bool = Fals
         return {"height": _blocks[-1]["height"], "blocks": [_block_summary(b) for b in picked]}
 
 
+@app.get("/blocks/after")
+def blocks_after(height: int, hash: str, limit: int = MAX_BLOCKS_PER_REQUEST) -> dict[str, Any]:
+    """The blocks after the caller's tip, oldest first: how a node keeps up
+    without fetching the whole chain (docs/FULL-NODE.md "Limits today").
+
+    `height` and `hash` name the caller's tip. `found` is false when this node
+    doesn't hold that block at that height: the caller is on another fork, or
+    ahead, and needs a full sync instead."""
+    limit = max(1, min(int(limit), MAX_BLOCKS_PER_REQUEST))
+    with _chain_lock:
+        tip = _blocks[-1]
+        if not 0 <= int(height) < len(_blocks) or _blocks[int(height)]["hash"] != hash:
+            return {"found": False, "tip_height": tip["height"], "tip_hash": tip["hash"]}
+        return {"found": True, "tip_height": tip["height"], "tip_hash": tip["hash"],
+                "blocks": _blocks[int(height) + 1:int(height) + 1 + limit]}
+
+
 def _entry_kind(entry: dict[str, Any]) -> str:
     if entry.get("coinbase"):
         return "coinbase"
@@ -2914,9 +2931,113 @@ def _fetch_chain(peer_url: str, http: Any = None) -> list[dict[str, Any]]:
     return list(reversed(newest_first))
 
 
+def _fork_work_from() -> int:
+    """The first height whose work counts in fork choice: where signed work
+    starts. Before it a job's work units are only the gateway's word, so a
+    made-up entry could claim any amount; there only a chain that extends
+    ours is ever taken (docs/BLOCKS-WITHOUT-JOBS.md)."""
+    return SIGNED_WORK_FROM_HEIGHT
+
+
 def _chain_work_since(chain: list[dict[str, Any]], common: int) -> int:
-    """Work units in the blocks of `chain` (indexed by height) above `common`."""
-    return sum(block_work_units(b) for b in chain[common + 1:])
+    """Work units fork choice weighs in the blocks of `chain` (indexed by
+    height) above `common`: only from `_fork_work_from()` on."""
+    start = max(common + 1, _fork_work_from())
+    return sum(block_work_units(b) for b in chain[start:])
+
+
+def _extend_locked(blocks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Check `blocks` (oldest first, starting right after our tip) against the
+    live state and apply them in place: the same checks a full sync runs, on
+    only the new blocks. Raises HTTPException(400) if any fails; then nothing
+    changes."""
+    chain = list(_blocks)  # indexed by height: the blocks before the one checked
+    window, vwindow = _work_window.copy(), _vwindow.copy()
+    seen, disputed, revealed = set(validator.seen_job_ids), set(_disputed), set(_revealed)
+    anchor = checkpoint_anchor(chain + blocks)
+    latest = time.time() + MAX_FUTURE_S
+    for block in blocks:
+        if int(block.get("time", 0)) > latest:
+            raise HTTPException(400, f"peer block {block.get('height')} is dated in the future")
+        if not _link_ok(chain[-1], block, seen, window, vwindow, chain, disputed, revealed, anchor):
+            raise HTTPException(400, f"peer chain broken at height {block.get('height')}")
+        chain.append(block)
+        window.push_block(block)
+        vwindow.push_block(block)
+    old = list(_blocks)
+    held = dict(_held)  # running self-pay jobs keep their reservations if still valid
+    pools = _pools_locked()
+    for pool in (_mempool, _htlc_pool, _dispute_pool, _reveal_pool, _held):
+        pool.clear()
+    _pending_work.clear()
+    try:
+        for block in blocks:
+            _blocks.append(block)
+            _apply_block_locked(block)
+    except ValueError as exc:  # checked above, so this is a bug; put everything back
+        _blocks[:] = old
+        _rebuild_state_locked()
+        _requeue_locked(pools, [])
+        _held.update(held)
+        raise HTTPException(400, f"peer chain has an invalid transfer: {exc}") from exc
+    requeued = _requeue_locked(pools, [])
+    for txid, (tx, exp, gw) in sorted(held.items(), key=lambda kv: kv[1][0].nonce):
+        try:
+            _admit_tx_locked(tx)
+        except ValueError:
+            continue  # its job landed in one of the new blocks, or its nonce is used
+        _mempool.pop(txid, None)
+        _held[txid] = (tx, exp, gw)
+    for block in blocks:
+        _append_block_log(block)
+    return {"synced": True, "local_height": _blocks[-1]["height"], "blocks": len(_blocks),
+            "replaced": 0, "added": len(blocks), "requeued": requeued, "incremental": True}
+
+
+def _extend_from(peer_url: str, http: Any = None) -> dict[str, Any] | None:
+    """Adopt the blocks a peer has on top of our tip, fetching only those.
+    None when the peer doesn't hold our tip (a fork: a full sync decides), or
+    doesn't serve /blocks/after."""
+    import httpx
+
+    url = f"{peer_url.rstrip('/')}/blocks/after"
+    added, result = 0, None
+    while True:
+        with _chain_lock:
+            tip = _blocks[-1]
+        params = {"height": tip["height"], "hash": tip["hash"], "limit": MAX_BLOCKS_PER_REQUEST}
+        try:
+            if http is None:
+                with httpx.Client(timeout=30.0) as client:
+                    resp = client.get(url, params=params)
+            else:
+                resp = http.get(url, params=params, timeout=30.0)
+            resp.raise_for_status()
+            body = resp.json()
+            found, blocks = bool(body["found"]), list(body.get("blocks") or [])
+        except (httpx.HTTPError, KeyError, TypeError, ValueError):
+            return result  # no incremental route there: the caller syncs in full
+        if not found:
+            return result
+        if not blocks:
+            break
+        with _chain_lock:
+            if _blocks[-1]["hash"] != tip["hash"]:
+                return result  # our tip moved meanwhile: let the caller decide
+            if blocks[0].get("height") != tip["height"] + 1:
+                raise HTTPException(400, "peer's blocks don't start after our tip")
+            result = _extend_locked(blocks)
+        added += len(blocks)
+        if len(blocks) < MAX_BLOCKS_PER_REQUEST:
+            break
+    if result is None:
+        with _chain_lock:
+            h = _blocks[-1]["height"]
+        return {"synced": False, "reason": "local tip is equal or ahead", "local_height": h,
+                "remote_height": h}
+    if PRUNE_PROOFS:
+        prune_proofs()
+    return {**result, "added": added}
 
 
 def _sync_from(peer_url: str, http: Any = None, upstream: bool = False) -> dict[str, Any]:
@@ -2936,6 +3057,10 @@ def _sync_from(peer_url: str, http: Any = None, upstream: bool = False) -> dict[
     (a restored or re-synced upstream); past MAX_REORG_BLOCKS that would be
     for good. More work still wins either way, and a lighter chain never does.
     """
+    # Most syncs only add blocks on top of ours: fetch and check just those.
+    extended = _extend_from(peer_url, http)
+    if extended is not None:  # the peer holds our tip: nothing of ours to replace
+        return extended
     remote = _fetch_chain(peer_url, http)  # oldest → newest
     if not remote:
         raise HTTPException(400, "peer returned no blocks")

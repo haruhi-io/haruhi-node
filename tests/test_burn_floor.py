@@ -87,6 +87,7 @@ class SelfDealingTests(unittest.TestCase):
                 w = WorkWindow(10)
                 for _ in range(10):
                     w.push(median)
+                w.work_height = h - 1  # the block checked is the h-th with work
                 floor = floor_per_unit(reward_atoms(h), median)
                 for units in (1, 3, median // 2 or 1, median, median + 1, 10 * median):
                     minted = chain_node.block_reward_atoms(h, units, w)
@@ -236,7 +237,7 @@ class RewardByWorkTests(ChainFloorTests):
     def test_bootstrap_blocks_still_mint_the_full_reward(self) -> None:
         # Block 1 (before FEE_REQUIRED_FROM_HEIGHT) carried no burn at all.
         self.assertEqual(self.coinbase(chain_node._blocks[1]), reward_atoms(1))
-        self.assertEqual(chain_node.block_reward_atoms(1, 1), reward_atoms(1))
+        self.assertEqual(chain_node.block_reward_atoms(1, 1, WorkWindow(10)), reward_atoms(1))
 
     def test_a_full_coinbase_on_a_light_block_is_refused(self) -> None:
         """A block sealed by a node without the rule mints the whole reward for

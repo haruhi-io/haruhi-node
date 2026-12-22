@@ -258,9 +258,14 @@ def _bond_changes(block: dict[str, Any]) -> list[tuple[str, int | None]]:
 
 
 class ValidatorWindow:
-    """Work per address over the last `size` blocks and each address's active
-    deposit, both readable at any of the last `keep` heights (a committee is
-    drawn from a recent block, not necessarily the tip)."""
+    """Work per address over the last `size` blocks with work and each
+    address's active deposit, both readable at any of the last `keep` heights
+    (a committee is drawn from a recent block, not necessarily the tip).
+
+    Blocks without jobs don't age the work out (docs/BLOCKS-WITHOUT-JOBS.md):
+    a quiet month of them would otherwise empty the pool and hand judging
+    back to the bootstrap validators. They still count as heights for `keep`,
+    since a committee seed is a height."""
 
     def __init__(self, size: int = VALIDATOR_WINDOW_BLOCKS, keep: int | None = None) -> None:
         self.size = max(1, int(size))
@@ -279,7 +284,8 @@ class ValidatorWindow:
         madded = _work_by_model(block) if h >= 1 else {}
         dropped: dict[str, int] = {}
         mdropped: dict[tuple[str, str], int] = {}
-        self._window.append((h, added, madded))
+        if h >= 1 and (block.get("pouw") or {}).get("work"):
+            self._window.append((h, added, madded))
         for a, u in added.items():
             self._totals[a] = self._totals.get(a, 0) + u
         for k, u in madded.items():

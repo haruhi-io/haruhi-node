@@ -8,10 +8,22 @@ destroyed (`fee_atoms`) and the rest go to the miner's own payout address.
 from __future__ import annotations
 
 import math
+import os
+
+# Quotes burn this much over the chain's floor (basis points). A job's
+# payment is signed when it is quoted, and a block sealed while it runs can
+# raise the floor: without a margin the chain then refuses the finished work.
+FLOOR_MARGIN_BPS = int(os.getenv("FLOOR_MARGIN_BPS", "300"))
 
 
 class PaymentError(RuntimeError):
     """The job cannot be paid (price too low for the burn, wallet empty, ...)."""
+
+
+def quoted_floor(floor_per_unit: int, margin_bps: int | None = None) -> int:
+    """The floor per unit a quote burns at: the chain's, plus FLOOR_MARGIN_BPS, rounded up."""
+    bps = FLOOR_MARGIN_BPS if margin_bps is None else margin_bps
+    return -(-int(floor_per_unit) * (10_000 + max(0, bps)) // 10_000)
 
 
 def min_charge_for(floor_per_unit: int, work_units: int, burn_ratio: float) -> int:

@@ -123,8 +123,10 @@ class ChainPaymentTests(unittest.TestCase):
         req.payment = self._pay(self.miner, atoms=1_000, burn=1_000)
         chain_node.submit_work(req)
         chain_node._balances[self.payer] = 0  # funds gone before the block
-        self.assertIsNone(chain_node.seal_block(now=tip_time() + INTERVAL))
-        self.assertEqual(chain_node._blocks[-1]["height"], 1)
+        block = chain_node.seal_block(now=tip_time() + INTERVAL)
+        # The block still seals (docs/BLOCKS-WITHOUT-JOBS.md), without the job and minting nothing.
+        self.assertEqual((block["height"], block["pouw"]["work"]), (2, []))
+        self.assertEqual(block["tx"][0]["value_atoms"], 0)
         self.assertEqual(chain_node._pending_work, [])
         self.assertEqual(chain_node._mempool, {})
         self.assertNotIn(self.miner, chain_node._balances)
@@ -200,33 +202,40 @@ class GatewayNeverPaysTests(unittest.TestCase):
         self.worker._payout_address = self.miner
         with self.assertRaises(ChainSubmitError):
             self.orch.execute(self._job(25_000))
-        self.assertIsNone(chain_node.seal_block(now=tip_time() + INTERVAL))
+        self.assertEqual(chain_node.seal_block(now=tip_time() + INTERVAL)["pouw"]["work"], [])
         self.assertNotIn(self.miner, chain_node._balances)
         self.assertEqual(chain_node._balances[self.gw], reward_atoms(1))
 
 
 class BurnFloorTests(unittest.TestCase):
-    """The floor is ceil(reward(h) / median work per block); an empty window
-    counts as BURN_FLOOR_WORK_TARGET (the bootstrap) per block."""
+    """The floor is ceil(reward(work height) / median work per block); an empty
+    window counts as BURN_FLOOR_WORK_TARGET (the bootstrap) per block."""
 
     def setUp(self) -> None:
         self.empty = WorkWindow(chain_node.BURN_FLOOR_WINDOW_BLOCKS)
+
+    def floor_at(self, work_height: int) -> int:
+        """The floor for the `work_height`-th block with work, the window still at bootstrap."""
+        w = WorkWindow(chain_node.BURN_FLOOR_WINDOW_BLOCKS)
+        w.work_height = work_height - 1
+        return chain_node.burn_floor_per_unit(work_height, w)
 
     def test_default_floor_at_launch_and_tail(self) -> None:
         self.assertEqual(chain_node.BURN_FLOOR_WORK_TARGET, 1_000)
         self.assertEqual(chain_node.burn_floor_per_unit(1, self.empty), 5_000_000)  # 50 coins / 1,000
         late = 10_000_000  # deep in the tail: 0.5 coin reward
         self.assertEqual(reward_atoms(late), 50_000_000)
-        self.assertEqual(chain_node.burn_floor_per_unit(late, self.empty), 50_000)
+        self.assertEqual(self.floor_at(late), 50_000)
 
     def test_floor_never_rises_as_emission_decays(self) -> None:
         heights = [1, 1_000, 100_000, 210_000, 500_000, 2_000_000]
-        floors = [chain_node.burn_floor_per_unit(h, self.empty) for h in heights]
+        floors = [self.floor_at(h) for h in heights]
         self.assertEqual(floors, sorted(floors, reverse=True))
-        self.assertAlmostEqual(
-            chain_node.burn_floor_per_unit(210_000, self.empty)
-            / chain_node.burn_floor_per_unit(1, self.empty), 0.5, delta=0.02
-        )
+        self.assertAlmostEqual(self.floor_at(210_000) / self.floor_at(1), 0.5, delta=0.02)
+
+    def test_floor_follows_the_work_height_not_the_height(self) -> None:
+        # A million blocks without jobs leave the schedule where it was.
+        self.assertEqual(chain_node.burn_floor_per_unit(1_000_000, self.empty), self.floor_at(1))
 
     def test_floor_follows_real_work(self) -> None:
         w = WorkWindow(chain_node.BURN_FLOOR_WINDOW_BLOCKS)

@@ -53,6 +53,9 @@ class TransferTests(unittest.TestCase):
         chain_node._tx_index.clear()
         chain_node.validator.seen_job_ids = set()
         chain_node._pending_work.clear()
+        chain_node._work_window = chain_node.WorkWindow(chain_node.BURN_FLOOR_WINDOW_BLOCKS)
+        chain_node._vwindow = chain_node.ValidatorWindow()
+        chain_node._vwindow.push_block(chain_node._genesis)
         chain_node.AUTO_SEAL = False  # tests seal explicitly
         self.port = 18333
         self.srv = _Server(chain_node.app, self.port)

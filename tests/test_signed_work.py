@@ -219,7 +219,7 @@ class SignedWorkTests(_ChainEnv):
         self.assertEqual(r.status_code, 200)
         entry = chain_node._pending_work[0]
         entry["seed_height"] = -100  # as if it waited far too long
-        self.assertIsNone(chain_node.seal_block(now=tip_time() + INTERVAL))
+        self.assertEqual(chain_node.seal_block(now=tip_time() + INTERVAL)["pouw"]["work"], [])
         self.assertEqual(chain_node._pending_work, [])
         self.assertEqual(chain_node._mempool, {})  # its payment went with it
 
@@ -424,7 +424,9 @@ class ReviewRegressionTests(_ChainEnv):
         old = chain_node.SIGNED_WORK_FROM_HEIGHT
         chain_node.SIGNED_WORK_FROM_HEIGHT = 2  # the next block is past activation
         try:
-            self.assertIsNone(chain_node.seal_block(now=tip_time() + INTERVAL))  # no block every peer rejects
+            block = chain_node.seal_block(now=tip_time() + INTERVAL)
+            self.assertEqual(block["pouw"]["work"], [])  # not in a block every peer rejects
+            self.assertTrue(chain_node._link_ok(chain_node._blocks[-2], block))
             self.assertEqual(chain_node._pending_work, [])
         finally:
             chain_node.SIGNED_WORK_FROM_HEIGHT = old

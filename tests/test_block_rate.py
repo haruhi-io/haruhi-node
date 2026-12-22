@@ -98,8 +98,20 @@ class BlockRateTests(unittest.TestCase):
         self.assertIsNotNone(chain_node.seal_block(now=tip_time() + INTERVAL))
         self.assertEqual(chain_node._blocks[-1]["height"], 2)
 
-    def test_no_work_no_block_no_coins(self) -> None:
-        self.assertIsNone(chain_node.seal_block(now=10**9))
+    def test_no_work_no_coins(self) -> None:
+        # A block without jobs still seals (docs/BLOCKS-WITHOUT-JOBS.md) but mints nothing.
+        block = chain_node.seal_block(now=10**9)
+        self.assertEqual(block["height"], 1)
+        self.assertEqual(block["tx"][0]["value_atoms"], 0)
+        self.assertEqual(sum(chain_node._balances.values()), 0)
+
+    def test_no_work_no_block_with_empty_blocks_off(self) -> None:
+        old = chain_node.SEAL_EMPTY_BLOCKS
+        chain_node.SEAL_EMPTY_BLOCKS = False
+        try:
+            self.assertIsNone(chain_node.seal_block(now=10**9))
+        finally:
+            chain_node.SEAL_EMPTY_BLOCKS = old
         self.assertEqual(chain_node._blocks[-1]["height"], 0)
         self.assertEqual(sum(chain_node._balances.values()), 0)
 

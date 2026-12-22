@@ -25,7 +25,7 @@ _MINER = "testhrh1pxqg4ptpkuvfa7s2sx7cgwuk0wnxghgwq4kxgpem4g9sc0ecdugpqjpnqap"
 _COMMIT = "9f2c4e7a1b3d5f6e8a0c2b4d6f8e0a1c3b5d7f9e1a3c5b7d9f1e3a5c7b9d1f3e"
 
 EX_HEALTH = {
-    "status": "ok", "height": 1412, "chain_height": 1412, "chain_url": "http://127.0.0.1:8332",
+    "status": "ok", "height": 1412, "chain_height": 1412, "chain_work_height": 1388, "chain_url": "http://127.0.0.1:8332",
     "capacity_market": True, "pays_on_chain": True,
     "network": {"miners": 2, "total_ram_gb": 256.0, "models_available": {"pouw-cpu-8b": 2},
                 "registry_size": 6},

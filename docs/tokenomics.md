@@ -11,9 +11,9 @@ Mining here is proof of useful work: miners spend real CPU cycles, RAM, and elec
 | Parameter | Value | Notes |
 |-----------|-------|-------|
 | Atom precision | 1 coin = 100,000,000 atoms | Same scale as Bitcoin satoshis |
-| Initial block reward | 50 coins | Height 1 |
+| Initial block reward | 50 coins | The first block with work |
 | Emission curve | Smooth per-block decay | No cliff halvings |
-| Decay half-life | 210,000 blocks | Reward halves in continuous compound sense |
+| Decay half-life | 210,000 blocks with work | Reward halves in continuous compound sense; blocks without jobs don't count |
 | Tail emission | 0.5 coins / block forever | Pays AI miner margins |
 | Soft narrative cap | ~21M coins from decay phase | Tail continues after |
 | Fee burn | Enforced by consensus | Tx fees 100% burned (min 1000 atoms); each paid job burns ≥ a reward-tracking floor; the gateway burns ≥ 50% of a request's price |
@@ -24,14 +24,20 @@ Mining here is proof of useful work: miners spend real CPU cycles, RAM, and elec
 
 Let `R0 = 50` coins, `H = 210000` (half-life in blocks), `T = 0.5` (tail).
 
-For block height `h >= 1`:
+For work height `h >= 1` (the count of blocks with work up to and including
+this one):
 
 ```
 decay(h) = R0 * 0.5 ** ((h - 1) / H)
 reward(h) = max(decay(h), T)
 ```
 
-Once `decay(h) < T`, every block pays exactly `T` forever (tail emission).
+Once `decay(h) < T`, every block with work pays at most `T` forever (tail emission).
+
+A block without jobs mints nothing and doesn't move `h`, so a quiet minute
+leaves the schedule where it was ([BLOCKS-WITHOUT-JOBS.md](BLOCKS-WITHOUT-JOBS.md)).
+Before blocks without jobs existed, a quiet minute made no block at all, so
+the schedule is the same as before.
 
 Reference implementation: [`chain/emission.py`](../chain/emission.py).
 
@@ -51,7 +57,7 @@ Reference implementation: [`chain/emission.py`](../chain/emission.py).
 ## Fee burn (enforced)
 
 - **On-chain tx fees** (transfers, locks, claims, refunds): **100% burned**, none to miners. Every tx carries at least `MIN_TX_FEE_ATOMS` (1000) ([chain/node.py](../chain/node.py)).
-- **Paid inference jobs** (from `FEE_REQUIRED_FROM_HEIGHT`, default 1440): each job's payment must burn at least `burn_floor_per_unit(h) * work_units`. The floor adapts to real traffic: `reward(h) / median work units per block` over the last day of blocks ("The adaptive burn floor" below). See [pouw.md](pouw.md) "Paying for requests".
+- **Paid inference jobs** (from work height `FEE_REQUIRED_FROM_HEIGHT`, default 1440: the 1,440th block with work, blocks without jobs not counted): each job's payment must burn at least `burn_floor_per_unit(h) * work_units`. The floor adapts to real traffic: `reward(h) / median work units per block` over the last 1,440 blocks with work ("The adaptive burn floor" below). See [pouw.md](pouw.md) "Paying for requests".
 - **Gateway pricing:** the reference gateway prices each job so that the payer's transfer burns `max(charge * FEE_BURN_RATIO, floor)` (default ratio 0.5) and pays the rest to the miner. The payer signs it from their own wallet; the gateway holds no coins.
 - High inference volume increases burns, offsetting tail inflation.
 - Net issuance ≈ `tail_emission - burned_fees` (can be negative in high-usage epochs).
@@ -103,7 +109,7 @@ Prices scale with `1,000 / median work per block`: ten times the traffic, a tent
 **Inflation.** USD inflation is not modelled. What moves the dollar price instead:
 
 - **HRH's own price swings**, far larger than a few percent a year of USD inflation.
-- **The floor falls on schedule.** It tracks the block reward, which halves every 210,000 blocks (~146 days at one block a minute) down to the 0.5 HRH tail: a 100× drop over roughly 2.7 years if blocks come every minute. So HRH-denominated prices fall over time, which can offset a rising HRH price. Nothing guarantees they balance.
+- **The floor falls on schedule.** It tracks the block reward, which halves every 210,000 blocks with work (~146 days if every minute has work) down to the 0.5 HRH tail: a 100× drop over roughly 2.7 years if every minute has work. Quiet minutes slow it down. So HRH-denominated prices fall over time, which can offset a rising HRH price. Nothing guarantees they balance.
 - **The floor exists for security, not pricing.** It makes self-dealing (paying yourself for fake jobs to mint coins) cost as much as it earns, which is why it follows the reward and real traffic, not a dollar value.
 
 **Decision: keep consensus priced in HRH.** A USD feed in consensus would make whoever runs it a trusted party. Gateways may quote customers in USD off-chain, converting at the market rate once one exists. The user still pays in HRH from their own wallet: the card/USDC front door was dropped on 2026-12-13.

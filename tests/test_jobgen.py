@@ -132,19 +132,22 @@ class BudgetTests(unittest.TestCase):
         gen = JobGenerator(Config(**conf), client=mock.Mock(), rng=random.Random(1),
                            chain=mock.Mock(), store=mock.Mock())
         gen.chain.in_bootstrap.return_value = False
+        gen.chain.median_work.return_value = None  # no work cap unless a test sets one
         gen.offers = lambda: offers
         gen.models = lambda: models
         gen.balance_atoms = lambda: balance
         gen.ready_payers = lambda count, per_job, min_atoms: {f"jobgen-{i}": 10**15 for i in range(1, count + 1)}
         self.sent: list[tuple[str, str]] = []
         self.outcome = "ok"
-        gen.send_job = lambda mid, payer, addr="": self.sent.append((mid, addr)) or (self.outcome, addr, None)
+        self.tokens: list[int] = []
+        gen.send_job = lambda mid, payer, addr="", tokens=None: (
+            self.sent.append((mid, addr)) or self.tokens.append(tokens) or (self.outcome, addr, None))
         return gen
 
     def round_after(self, gen: JobGenerator, seconds: float):
         """A round as if `seconds` passed since the last one."""
         import time
-        gen._budget_at = time.monotonic() - seconds
+        gen._budget_at = time.time() - seconds
         self.sent.clear()
         return gen.run_round()
 
@@ -227,6 +230,87 @@ class BudgetTests(unittest.TestCase):
         gen._ensure_account = lambda label: label
         res = self.round_after(gen, 60)
         self.assertEqual(res.sent, 2)
+
+
+
+class WorkCapTests(BudgetTests):
+    """A round's most possible work stays at or under the chain's median, so
+    an own job's burn (paid on max_tokens) never exceeds what its block mints."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        for m, w in zip(self.models, (1, 11)):  # small: weight 1, big: weight 11
+            m["pouw"]["work_weight"] = w
+
+    def test_round_work_stays_under_the_median(self) -> None:
+        gen = self.generator([offer("m-own", OWN, "small"), offer("m-own2", OWN, "big")], balance=0,
+                             max_tokens=96, min_tokens=24)
+        gen.chain.median_work.return_value = 400
+        for _ in range(6):
+            res = self.round_after(gen, 60)
+            units = sum(t * (11 if mid == "big" else 1) for (mid, _), t in zip(self.sent, self.tokens))
+            self.assertLessEqual(units, 400)
+            self.assertGreaterEqual(res.sent, 1)
+
+    def test_a_job_that_does_not_fit_is_shortened_or_left_out(self) -> None:
+        gen = self.generator([offer("m-own", OWN, "big")], balance=0, max_tokens=96, min_tokens=24)
+        gen.chain.median_work.return_value = 11 * 40  # room for 40 tokens of "big"
+        self.round_after(gen, 60)
+        self.assertEqual((self.sent, self.tokens), ([("big", OWN)], [40]))
+        gen.chain.median_work.return_value = 11 * 20  # under the 24-token minimum
+        res = self.round_after(gen, 60)
+        self.assertEqual(res.sent, 0)
+
+    def test_own_miners_take_turns_when_only_one_fits(self) -> None:
+        gen = self.generator([offer("m-own", OWN, "small"), offer("m-own2", OWN, "small")], balance=0,
+                             max_tokens=96, min_tokens=24)
+        gen.chain.median_work.return_value = 100  # one 96-token job of weight 1
+        got = []
+        for _ in range(4):
+            self.round_after(gen, 60)
+            got += [len(self.sent)]
+        self.assertEqual(got, [1, 1, 1, 1])
+        self.assertEqual(set(gen.last_served), {"m-own", "m-own2"})
+
+    def test_asks_for_about_as_many_tokens_as_answers_use(self) -> None:
+        gen = self.generator([offer("m-own", OWN, "small")], balance=0, max_tokens=96, min_tokens=24)
+        self.assertEqual(gen.tokens_for("small"), 96)  # nothing learned yet
+        for _ in range(20):
+            gen._learn("small", 40)
+        self.assertEqual(gen.tokens_for("small"), 44)  # 40 plus 10%
+        for _ in range(20):
+            gen._learn("small", 5)
+        self.assertEqual(gen.tokens_for("small"), 24)  # never under the minimum
+        for _ in range(20):
+            gen._learn("small", 500)
+        self.assertEqual(gen.tokens_for("small"), 96)  # nor over the maximum
+
+    def test_send_job_learns_from_the_reply(self) -> None:
+        gen = JobGenerator(Config(gateway_url="http://gw"), client=mock.Mock(), rng=random.Random(1),
+                           chain=mock.Mock(), store=mock.Mock())
+        reply = {"pouw": {"miner_id": "m"}, "usage": {"completion_tokens": 33},
+                 "choices": [{"message": {"content": "hi"}}]}
+        with mock.patch("gateway.jobgen.pay_and_run", return_value=reply) as pay:
+            gen.send_job("small", "jobgen-1", OWN, 50)
+        self.assertEqual(pay.call_args.kwargs["max_tokens"], 50)
+        self.assertEqual(gen.used, {"small": 33.0})
+
+    def test_budget_turns_and_lengths_survive_a_restart(self) -> None:
+        import tempfile
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        path = str(Path(tmp.name) / "jobgen-state.json")
+        gen = self.generator([offer("m-a", OUT_A, "small")], balance=0, state_path=path)
+        gen.budget, gen.last_served, gen.used = 123.0, {"m-a": 5.0}, {"small": 40.0}
+        gen._budget_at = 1000.0
+        gen.save_state()
+        again = self.generator([offer("m-a", OUT_A, "small")], balance=0, state_path=path)
+        self.assertEqual((again.budget, again.last_served, again.used, again._budget_at),
+                         (123.0, {"m-a": 5.0}, {"small": 40.0}, 1000.0))
+
+    def test_state_file_defaults_next_to_the_wallet(self) -> None:
+        with mock.patch.dict(os.environ, {"NETWORK": "testnet", "JOBGEN_WALLET": "/x/wallet.json"}):
+            self.assertEqual(Config.from_env().state_path, "/x/jobgen-state.json")
 
 
 class FundingPaysTests(unittest.TestCase):

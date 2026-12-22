@@ -33,6 +33,16 @@ class ChainClient:
             return None
         return int(self._get("/health").get("height", 0))
 
+    def tip_heights(self) -> tuple[int, int | None] | None:
+        """(height, work height) of the tip. The height moves every minute while
+        the node seals blocks without jobs; the work height moves only when jobs
+        land (docs/BLOCKS-WITHOUT-JOBS.md)."""
+        if not self.enabled:
+            return None
+        h = self._get("/health")
+        work = h.get("work_height")
+        return int(h.get("height", 0)), (int(work) if work is not None else None)
+
     def _get(self, path: str) -> dict[str, Any]:
         with httpx.Client(timeout=10.0) as client:
             resp = client.get(f"{self.base_url}{path}")
@@ -44,11 +54,18 @@ class ChainClient:
         rules = self._get("/work/pending")
         return int(rules["min_burn_atoms_per_unit"]), int(rules.get("min_tx_fee_atoms", 1000))
 
+    def median_work(self) -> int | None:
+        """Median work units per block the burn floor (and, from
+        REWARD_BY_WORK_FROM_HEIGHT, the reward) is measured against.
+        None from a node that doesn't publish it."""
+        value = self._get("/work/pending").get("burn_floor_median_work")
+        return int(value) if value is not None else None
+
     def in_bootstrap(self) -> bool:
         """Whether the next block still takes work without a payment
-        (before FEE_REQUIRED_FROM_HEIGHT, when nobody holds coins yet)."""
-        rules = self._get("/work/pending")
-        return int(rules["next_height"]) < int(rules["fee_required_from_height"])
+        (before work height FEE_REQUIRED_FROM_HEIGHT, when nobody holds coins
+        yet; blocks without jobs don't count toward it)."""
+        return not self._get("/work/pending")["fees_required"]
 
     def outside_validators(self) -> int:
         """Validators in the chain's pool at the tip that are not the founder's."""

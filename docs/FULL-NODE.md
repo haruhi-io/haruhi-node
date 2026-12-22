@@ -104,8 +104,9 @@ the networks are published, not who runs them, unless you want to be named.
 
 ## Limits today
 
-- A follower re-checks the whole chain at each new block, and `/blocks`
-  serves at most 10,000 blocks per request.
+- A follower re-checks the whole chain at each new block. `/blocks` serves
+  at most 10,000 blocks per request, and sync pages back through as many
+  requests as the chain needs.
 - Followers don't make blocks. Several block producers need a fork rule that
   isn't built yet, so for now
   the value of a follower is an independent, verified copy of the ledger

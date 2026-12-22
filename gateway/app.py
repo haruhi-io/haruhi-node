@@ -21,7 +21,7 @@ from gateway.terms import TERMS_NOT_ACCEPTED, TermsLog, terms_info
 from gateway.ratelimit import KeyedLimiter, RateLimited, retry_after_header
 from gateway.chain_client import ChainSubmitError
 from gateway.market import AUTO_MODEL, CapacityMarket
-from gateway.payer import PaymentError, min_charge_for, split_charge
+from gateway.payer import PaymentError, min_charge_for, quoted_floor, split_charge
 from proto.units import hrh
 from gateway.orchestrator import CommitteeUnavailable, ModelMismatchError, Orchestrator, ReceiptError
 from gateway.pull import AuthError, PullMiners
@@ -268,15 +268,16 @@ def _budget_atoms(body: ChatCompletionRequest) -> int | None:
 @app.get("/health", tags=[TAG_NETWORK], summary="Gateway health",
          responses=apidocs.example(apidocs.EX_HEALTH))
 def health() -> dict[str, Any]:
-    chain_height = None
+    chain_height = chain_work_height = None
     try:
-        chain_height = orchestrator.chain.tip_height()
+        chain_height, chain_work_height = orchestrator.chain.tip_heights() or (None, None)
     except Exception:  # noqa: BLE001
-        chain_height = None
+        chain_height = chain_work_height = None
     return {
         "status": "ok",
         "height": ledger.next_height() - 1,
         "chain_height": chain_height,
+        "chain_work_height": chain_work_height,  # blocks with jobs: moves only when work lands
         "chain_url": orchestrator.chain.base_url or None,
         "capacity_market": USE_MARKET,
         "pays_on_chain": orchestrator.chain.enabled,
@@ -349,7 +350,7 @@ def list_models() -> dict[str, Any]:
     floor_1k = None
     if orchestrator.chain.enabled:
         try:
-            floor_1k = min_charge_for(orchestrator.chain.burn_rules()[0], 1000, FEE_BURN_RATIO)
+            floor_1k = min_charge_for(quoted_floor(orchestrator.chain.burn_rules()[0]), 1000, FEE_BURN_RATIO)
         except Exception:  # noqa: BLE001 - chain unreachable: list models without prices
             floor_1k = None
     data: list[dict[str, Any]] = [
@@ -812,7 +813,9 @@ def prepare_job(body: PrepareJobRequest) -> dict[str, Any]:
     budget = _budget_atoms(body)
     requested = body.model or DEFAULT_MODEL
     try:
-        floor, min_fee = orchestrator.chain.burn_rules()
+        chain_floor, min_fee = orchestrator.chain.burn_rules()
+        # Quote over the floor, so a block sealed while the job runs doesn't void it.
+        floor = quoted_floor(chain_floor)
         spendable, nonce = orchestrator.chain.account(body.payer_address)
         bootstrap = orchestrator.chain.in_bootstrap()
     except httpx.HTTPError as exc:

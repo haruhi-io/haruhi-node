@@ -293,6 +293,21 @@ class GatewaySelfPayTests(_ChainEnv):
     def run_job(self, job_id: str, tx: TransferTx):
         return self.client.post(f"/v1/jobs/{job_id}/run", json={"payment": tx.model_dump()})
 
+    def test_quote_burns_a_margin_over_the_floor(self) -> None:
+        """A block sealed while the job runs may raise the floor a little; the
+        quote's margin keeps the finished work acceptable."""
+        from gateway.payer import FLOOR_MARGIN_BPS, quoted_floor
+        self.assertEqual(quoted_floor(1_000, 300), 1_030)
+        self.assertEqual(quoted_floor(1_001, 300), 1_032)  # rounded up
+        self.assertEqual(quoted_floor(1_000, 0), 1_000)
+        chain_floor = self.chain.burn_rules()[0]
+        r = self.prepare()
+        self.assertEqual(r.status_code, 200, r.text)
+        price = r.json()["price"]
+        self.assertEqual(price["burn_floor_per_unit"], quoted_floor(chain_floor))
+        self.assertGreater(FLOOR_MARGIN_BPS, 0)
+        self.assertGreaterEqual(price["burn_atoms"], quoted_floor(chain_floor) * price["work_units_max"])
+
     def test_pays_the_miner_from_the_users_own_wallet(self) -> None:
         r = self.prepare()
         self.assertEqual(r.status_code, 200, r.text)

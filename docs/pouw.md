@@ -134,8 +134,8 @@ Empty-nonce / hash-only blocks are **invalid** on mainnet consensus rules once P
 Work does **not** mint a block on arrival. Since 2026-11-14:
 
 1. The gateway submits attested work to `POST /work/submit`. The node checks the attestation, the work root, replay, and that commitment and attestation agree on `payout_address` and `work_units`. Then it queues the work.
-2. The node seals **at most one block per `BLOCK_INTERVAL_S` (60 s)**, holding every queued job (up to `MAX_WORK_PER_BLOCK`). No queued work means no block and no coins.
-3. The coinbase is exactly `emission(h)`, split across payout addresses in proportion to work units. The split is deterministic: addresses sorted, floor shares, leftover atoms to the address with the most work (ties: the lowest address).
+2. The node seals **at most one block per `BLOCK_INTERVAL_S` (60 s)**, holding every queued job (up to `MAX_WORK_PER_BLOCK`). With no queued work it still seals one (`SEAL_EMPTY_BLOCKS`, on by default): a block without jobs mints nothing but confirms waiting transactions and keeps deadlines moving ([BLOCKS-WITHOUT-JOBS.md](BLOCKS-WITHOUT-JOBS.md)).
+3. The coinbase is exactly `emission(h)` at the block's work height `h` (blocks with work so far), scaled by work ([tokenomics.md](tokenomics.md) "Reward by work"), and split across payout addresses in proportion to work units. A block without jobs has a coinbase of 0. The split is deterministic: addresses sorted, floor shares, leftover atoms to the address with the most work (ties: the lowest address).
 4. Block hash = `SHA256(height:prev:time:work_root:tx_root)`, where `work_root` hashes the list of job work roots and `tx_root` hashes every transaction.
 
 Every node re-checks all of this when it loads its log or syncs from a peer: the interval, every job's work root, no repeated job, and the exact split. So a doctored block is refused.
@@ -281,7 +281,7 @@ Rules for pruned blocks:
 
 Pruning is one way for that node. Someone who wants to verify every signature from genesis needs a node that kept them, so run at least one node with `PRUNE_PROOFS` unset (the home box). What a pruning node trusts is exactly what a checkpoint already means: the history up to it is the agreed one.
 
-**Still one block producer.** Every node seals its own queued work; there is no rule yet for which of two valid blocks at the same height wins beyond "longer chain". That is fine while one sealer runs the network and other nodes only follow, and it must be solved before independent operators seal blocks.
+**Still one block producer.** Every node seals its own queued work. Fork choice prefers the chain with more work since the split, takes a longer chain that only adds to ours, and refuses a fork with the same work ([BLOCKS-WITHOUT-JOBS.md](BLOCKS-WITHOUT-JOBS.md) "Why fork choice had to change"). That stops a free run of blocks without jobs from replacing real ones. It doesn't decide who may seal which height, so two sealers would still each keep their own chain. That is fine while one sealer runs the network and other nodes only follow, and it must be solved before independent operators seal blocks.
 
 ## Settlement flow
 

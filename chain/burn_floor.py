@@ -17,6 +17,13 @@ outweighs it.
 
 The cost of this guarantee: together, users burn about one block reward per
 block. Prices per token fall as real demand grows.
+
+Blocks without jobs (docs/BLOCKS-WITHOUT-JOBS.md) are left out of the window:
+it holds the last BURN_FLOOR_WINDOW_BLOCKS blocks that carried work. Counted
+as 0, a quiet day would pull the median to 0 and the floor up to a whole
+block reward per unit. The window also counts every block with work it has
+seen (`work_height`, which the emission schedule and the bootstrap follow)
+and their total work (`total_work`, what fork choice compares).
 """
 
 from __future__ import annotations
@@ -38,6 +45,8 @@ class WorkWindow:
         self.size = max(1, int(size))
         self._order: deque[int] = deque()
         self._sorted: list[int] = []
+        self.work_height = 0  # blocks with work pushed so far, all of them
+        self.total_work = 0  # their work units, all of them
         for b in blocks:
             self.push_block(b)
 
@@ -50,8 +59,14 @@ class WorkWindow:
             del self._sorted[bisect_left(self._sorted, old)]
 
     def push_block(self, block: dict[str, Any]) -> None:
-        if int(block.get("height", 0)) >= 1:  # genesis carries no work
-            self.push(block_work_units(block))
+        """Count a block. One without work (genesis, or a block that only
+        carries transactions) changes nothing."""
+        units = block_work_units(block) if int(block.get("height", 0)) >= 1 else 0
+        if units <= 0:
+            return
+        self.work_height += 1
+        self.total_work += units
+        self.push(units)
 
     def __len__(self) -> int:
         return len(self._order)
@@ -71,6 +86,8 @@ class WorkWindow:
         w = WorkWindow(self.size)
         w._order = deque(self._order)
         w._sorted = list(self._sorted)
+        w.work_height = self.work_height
+        w.total_work = self.total_work
         return w
 
 

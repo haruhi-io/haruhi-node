@@ -7,7 +7,7 @@
 # being down, when nothing here can send anything.
 #
 # Checks: disk, free memory, the WireGuard tunnel to the edge, every compose
-# service running, gateway /health with a live miner and a fresh OFAC list, chain height moving,
+# service running, gateway /health with a live miner and a fresh OFAC list, jobs landing on chain,
 # clock synchronised, last backup recent. Needs no root.
 #
 # By hand: ./healthcheck.sh -v  (prints every check)
@@ -20,7 +20,7 @@ num() { v="${!1:-$(envval "$1")}"; echo "${v:-$2}"; }  # environment, then .env,
 
 DISK_PCT=$(num HEALTH_DISK_PCT 85)          # alert at or above this use of /
 MEM_PCT=$(num HEALTH_MEM_PCT 5)             # alert below this share of RAM available
-STALL_MIN=$(num HEALTH_STALL_MIN 20)        # chain height unchanged this long
+STALL_MIN=$(num HEALTH_STALL_MIN 20)        # no block with jobs this long
 BACKUP_H=$(num HEALTH_BACKUP_H 26)          # last good backup older than this
 REPEAT_H=$(num HEALTH_REPEAT_H 6)
 EDGE_IP=$(num HEALTH_EDGE_IP "$(num EDGE_WG_IP 10.8.0.1)")  # the edge's WireGuard address
@@ -79,7 +79,10 @@ else
 import json, sys
 h = json.loads(sys.argv[1])
 s = h.get("sanctions") or {}
-print(h.get("status"), (h.get("pull") or {}).get("pull_miners_live", 0), h.get("chain_height", -1),
+# The work height (blocks with jobs), not the height: blocks without jobs seal every
+# minute (docs/BLOCKS-WITHOUT-JOBS.md), so the height moves even when no job lands.
+work = h.get("chain_work_height")
+print(h.get("status"), (h.get("pull") or {}).get("pull_miners_live", 0), h.get("chain_height", -1) if work is None else work,
       int(bool(s.get("stale"))), s.get("addresses", 0))
 ' "$health" 2>/dev/null || echo "bad 0 -1 1 0")
   check gateway $([ "$status" = ok ]; echo $?) "gateway status $status"
@@ -91,7 +94,7 @@ print(h.get("status"), (h.get("pull") or {}).get("pull_miners_live", 0), h.get("
     echo "$height $now" > "$STATE/height"; since=$now
   fi
   stalled=$(( (now - since) / 60 ))
-  check chain $([ "$stalled" -lt "$STALL_MIN" ]; echo $?) "chain height $height, unchanged for ${stalled} min"
+  check chain $([ "$stalled" -lt "$STALL_MIN" ]; echo $?) "chain work height $height, no block with jobs for ${stalled} min"
 fi
 
 # Clock (miners' requests are refused beyond 120 s of skew)

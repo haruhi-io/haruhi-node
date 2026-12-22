@@ -24,7 +24,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
 
-from chain.burn_floor import WorkWindow, floor_per_unit
+from chain.burn_floor import WorkWindow, block_work_units, floor_per_unit
 from chain.consensus import BlockTemplate, PouwBlockValidator
 from chain.emission import reward_atoms
 from chain.p2p import NETWORK_MAGIC, PROTOCOL_VERSION, USER_AGENT, PeerBook, dialback_url
@@ -141,9 +141,12 @@ MAX_WORK_PER_BLOCK = int(os.getenv("MAX_WORK_PER_BLOCK", "1000"))
 # gateway waits for a miner (pickup 120 s + result 600 s by default).
 PAYMENT_HOLD_S = float(os.getenv("PAYMENT_HOLD_S", "900"))
 MAX_HELD_PAYMENTS = int(os.getenv("MAX_HELD_PAYMENTS", "10000"))
-# From this height on, every job in a block must carry a signed coin payment
-# to its miner that burns at least `burn_floor_per_unit(height)` per work unit.
-# Before it, nobody holds coins yet, so work may be unpaid (bootstrap).
+# From this work height on (the count of blocks that carry jobs, this one
+# included; blocks without jobs don't count), every job in a block must carry
+# a signed coin payment to its miner that burns at least
+# `burn_floor_per_unit(height)` per work unit. Before it, nobody holds coins
+# yet, so work may be unpaid (bootstrap). A work height, not a plain height,
+# so a quiet launch can't use up the free blocks (docs/BLOCKS-WITHOUT-JOBS.md).
 FEE_REQUIRED_FROM_HEIGHT = int(os.getenv("FEE_REQUIRED_FROM_HEIGHT", "1440"))
 # Adaptive burn floor (chain/burn_floor.py):
 #   floor/unit(h) = ceil(reward(h) / median work units per block over the
@@ -171,6 +174,12 @@ LEGACY_BURN_FLOOR_WORK_TARGET = 1_000_000
 # before that a job is free anyway, so the bootstrap mints full rewards.
 REWARD_BY_WORK_FROM_HEIGHT = int(os.getenv("REWARD_BY_WORK_FROM_HEIGHT", "0"))
 AUTO_SEAL = os.getenv("AUTO_SEAL", "1") not in ("0", "false", "False")
+# Node policy, not consensus (docs/BLOCKS-WITHOUT-JOBS.md): seal a block every
+# BLOCK_INTERVAL_S even when no job is queued. It mints nothing, confirms what
+# is waiting, and keeps every deadline that counts blocks (swap locks,
+# disputes, unbonding, held pay, spot-check reveals) moving at about one block
+# a minute. Off: a block seals only with a job, and a quiet chain stops.
+SEAL_EMPTY_BLOCKS = os.getenv("SEAL_EMPTY_BLOCKS", "1") not in ("0", "false", "False", "")
 # Follower mode: with UPSTREAM_URL set (a sealing node, e.g.
 # https://gateway.haruhi.io/chain) this node never seals. Every
 # FOLLOW_INTERVAL_S it adopts the upstream's new blocks, checked exactly like
@@ -891,17 +900,36 @@ def _check_signed_entry(e: dict[str, Any], height: int, vwindow: ValidatorWindow
     return ""
 
 
+def _window(window: WorkWindow | None) -> WorkWindow:
+    # `is None`, not `or`: a window with no blocks in it yet is empty (falsy),
+    # and replaying a chain from genesis must not read the live one instead.
+    return _work_window if window is None else window
+
+
 def median_work(window: WorkWindow | None = None) -> int:
-    """Median work units per block that the next floor is measured against."""
-    return (window or _work_window).median(BURN_FLOOR_WORK_TARGET)
+    """Median work units per block with work that the next floor is measured against."""
+    return _window(window).median(BURN_FLOOR_WORK_TARGET)
+
+
+def next_work_height(window: WorkWindow | None = None) -> int:
+    """The work height the next block with jobs will have: blocks with work
+    in `window` (the blocks before it; default: the live chain's), plus one.
+    The emission schedule and the bootstrap count these, not heights."""
+    return _window(window).work_height + 1
+
+
+def fees_required(window: WorkWindow | None = None) -> bool:
+    """Must a job in the next block with work carry a payment?"""
+    return next_work_height(window) >= FEE_REQUIRED_FROM_HEIGHT
 
 
 def burn_floor_per_unit(height: int, window: WorkWindow | None = None) -> int:
     """Floor per work unit at `height`. `window` must hold the blocks before
     `height`; the default is the live chain's, right for the next block."""
+    reward = reward_atoms(next_work_height(window))
     if height < BURN_FLOOR_ADAPTIVE_FROM_HEIGHT:
-        return floor_per_unit(reward_atoms(max(1, height)), LEGACY_BURN_FLOOR_WORK_TARGET)
-    return floor_per_unit(reward_atoms(max(1, height)), median_work(window))
+        return floor_per_unit(reward, LEGACY_BURN_FLOOR_WORK_TARGET)
+    return floor_per_unit(reward, median_work(window))
 
 
 def _work_list_units(work: list[dict[str, Any]]) -> int:
@@ -910,9 +938,15 @@ def _work_list_units(work: list[dict[str, Any]]) -> int:
 
 def block_reward_atoms(height: int, work_units: int, window: WorkWindow | None = None) -> int:
     """What the coinbase of a block at `height` with `work_units` of work mints.
-    `window` must hold the blocks before `height` (default: the live chain's)."""
-    full = reward_atoms(height)
-    if height < max(REWARD_BY_WORK_FROM_HEIGHT, BURN_FLOOR_ADAPTIVE_FROM_HEIGHT, FEE_REQUIRED_FROM_HEIGHT):
+    `window` must hold the blocks before `height` (default: the live chain's).
+
+    A block without work mints nothing. A block with work takes the schedule's
+    reward at its work height, so blocks without jobs never use up the
+    schedule (docs/BLOCKS-WITHOUT-JOBS.md)."""
+    if int(work_units) <= 0:
+        return 0
+    full = reward_atoms(next_work_height(window))
+    if height < max(REWARD_BY_WORK_FROM_HEIGHT, BURN_FLOOR_ADAPTIVE_FROM_HEIGHT) or not fees_required(window):
         return full
     median = max(1, median_work(window))
     return full * min(max(0, int(work_units)), median) // median
@@ -1008,6 +1042,18 @@ def _has_pruned(block: dict[str, Any]) -> bool:
     return any(is_pruned(e) for e in (block.get("pouw") or {}).get("work") or [])
 
 
+def _window_after(prev: dict[str, Any]) -> WorkWindow:
+    """The work window of the live chain up to and including `prev`: the live
+    one when `prev` is the tip, else rebuilt (a block of the live chain checked
+    again after later blocks were sealed). Callers that replay or sync pass
+    their own window; this default is for checking one block in place."""
+    h = int(prev.get("height", 0))
+    if prev.get("hash") == _blocks[-1]["hash"] or not 0 <= h < len(_blocks) \
+            or _blocks[h].get("hash") != prev.get("hash"):
+        return _work_window
+    return WorkWindow(BURN_FLOOR_WINDOW_BLOCKS, _blocks[1:h + 1])
+
+
 def _link_ok(prev: dict[str, Any], block: dict[str, Any], seen_jobs: set[str] | None = None,
              window: WorkWindow | None = None, vwindow: ValidatorWindow | None = None,
              chain: list[dict[str, Any]] | None = None, disputed: set[str] | None = None,
@@ -1016,8 +1062,9 @@ def _link_ok(prev: dict[str, Any], block: dict[str, Any], seen_jobs: set[str] | 
 
     * next height, hash commits to prev hash + work root + every tx
     * at least BLOCK_INTERVAL_S after the previous block (the rate limit)
-    * a non-empty work list; each entry's work root recomputes, quorum passed,
-      work_units >= 1, no job seen before
+    * a work list, possibly empty (a block without jobs mints nothing:
+      docs/BLOCKS-WITHOUT-JOBS.md); each entry's work root recomputes, quorum
+      passed, work_units >= 1, no job seen before
     * from SIGNED_WORK_FROM_HEIGHT: each entry's miner receipt and committee
       votes verify (chain/committee.py)
     * a job-bound (self-pay) transfer is the payment of a work entry in this
@@ -1042,6 +1089,8 @@ def _link_ok(prev: dict[str, Any], block: dict[str, Any], seen_jobs: set[str] | 
         height = block.get("height")
         if not isinstance(height, int) or height != prev["height"] + 1:
             return False
+        if window is None:
+            window = _window_after(prev)
         if CHECKPOINTS.get(height, block.get("hash")) != block.get("hash"):
             return False
         if int(block.get("time", -1)) < int(prev.get("time", 0)) + BLOCK_INTERVAL_S:
@@ -1059,7 +1108,7 @@ def _link_ok(prev: dict[str, Any], block: dict[str, Any], seen_jobs: set[str] | 
             height, prev["hash"], pouw.get("work_root", ""), tx_root(txs), int(block["time"]), salt
         ):
             return False
-        if not work or pouw.get("work_root") != block_work_root(work):
+        if not isinstance(work, list) or pouw.get("work_root") != block_work_root(work):
             return False
         # Every entry after the coinbase is exactly one kind of transaction;
         # the coinbase carries none. (Anything else could smuggle a deposit
@@ -1092,7 +1141,7 @@ def _link_ok(prev: dict[str, Any], block: dict[str, Any], seen_jobs: set[str] | 
             elif height >= SIGNED_WORK_FROM_HEIGHT and _check_signed_entry(e, height, vwindow):
                 return False
             pay_id = e.get("payment_txid")
-            if height >= FEE_REQUIRED_FROM_HEIGHT and not pay_id:
+            if not pay_id and fees_required(window):
                 return False  # unpaid work after the bootstrap period
             if pay_id:
                 pay = transfers.get(pay_id)
@@ -1353,7 +1402,7 @@ class SubmitWorkRequest(BaseModel):
     attestation: Attestation  # carries the miner's own payout_address + work_units
     # Signed coin payment to the miner for this job: `atoms` to the miner,
     # `fee_atoms` burned (>= burn_floor_per_unit(height) * work_units).
-    # Required once the block height reaches FEE_REQUIRED_FROM_HEIGHT.
+    # Required once the next work height reaches FEE_REQUIRED_FROM_HEIGHT.
     payment: TransferTx | None = None
 
 
@@ -1429,6 +1478,7 @@ def startup() -> None:
 def health() -> dict[str, Any]:
     with _chain_lock:
         tip = _blocks[-1]
+        work_height, chain_work = _work_window.work_height, _work_window.total_work
     return {
         "status": "ok",
         "network": NETWORK,
@@ -1440,6 +1490,9 @@ def health() -> dict[str, Any]:
         "user_agent": USER_AGENT,
         "height": tip["height"],
         "bestblockhash": tip["hash"],
+        # Fork choice compares total work, not height (docs/BLOCKS-WITHOUT-JOBS.md).
+        "work_height": work_height,
+        "chain_work": chain_work,
         "peer_count": len(peers.peers),
         # Can other nodes connect to this one? None until a peer has checked.
         "reachable": peers.self_reachable,
@@ -1675,7 +1728,7 @@ def submit_work(body: SubmitWorkRequest) -> dict[str, Any]:
             if bad:
                 raise HTTPException(400, {"errors": [f"work proof: {bad}"]})
         pay = body.payment
-        if pay is None and height >= FEE_REQUIRED_FROM_HEIGHT:
+        if pay is None and fees_required():
             raise HTTPException(402, "payment required: signed transfer to the miner that burns a fee")
         if pay is not None:
             if pay.to_address != pay_to:
@@ -2014,7 +2067,10 @@ def pending_work() -> dict[str, Any]:
             "next_height": _blocks[-1]["height"] + 1,
             "seals_in_s": max(0, _next_seal_at_locked() - int(time.time())),
             "block_interval_s": BLOCK_INTERVAL_S,
-            "fee_required_from_height": FEE_REQUIRED_FROM_HEIGHT,
+            "fee_required_from_height": FEE_REQUIRED_FROM_HEIGHT,  # a work height
+            "next_work_height": next_work_height(),
+            "fees_required": fees_required(),
+            "seals_empty_blocks": SEAL_EMPTY_BLOCKS,
             "min_burn_atoms_per_unit": burn_floor_per_unit(_blocks[-1]["height"] + 1),
             "min_tx_fee_atoms": MIN_TX_FEE_ATOMS,  # every transfer burns at least this
             "burn_floor_work_target": BURN_FLOOR_WORK_TARGET,  # bootstrap work per block
@@ -2086,13 +2142,17 @@ def _entry_txid(entry: dict[str, Any]) -> str:
 
 
 def seal_block(now: float | None = None) -> dict[str, Any] | None:
-    """Seal one block from queued work, if the interval has passed. Else None.
+    """Seal one block, if the interval has passed. Else None.
 
-    No queued work means no block and no new coins.
+    The block holds every queued job that can go in, and the reward is split
+    over them. With no job, it still seals when SEAL_EMPTY_BLOCKS is on: it
+    mints nothing, confirms whatever transactions are waiting, and moves the
+    deadlines that count blocks (docs/BLOCKS-WITHOUT-JOBS.md). With it off,
+    no job means no block.
     """
     t = int(now if now is not None else time.time())
     with _chain_lock:
-        if not _pending_work:
+        if not _pending_work and not SEAL_EMPTY_BLOCKS:
             return None
         tip = _blocks[-1]
         if t < _next_seal_at_locked():
@@ -2110,7 +2170,7 @@ def seal_block(now: float | None = None) -> dict[str, Any] | None:
             _pending_work.remove(e)
             if e.get("payment_txid"):
                 _mempool.pop(e["payment_txid"], None)
-        if not _pending_work:
+        if not _pending_work and not SEAL_EMPTY_BLOCKS:
             return None
         snap = _snapshot_locked()
         index_mark = len(_tx_index)
@@ -2132,10 +2192,10 @@ def seal_block(now: float | None = None) -> dict[str, Any] | None:
                 keep.append(e)
             elif pay_id and pay_id in _mempool:
                 keep.append(e)  # payment not drained this round; try next block
-            elif not pay_id and height < FEE_REQUIRED_FROM_HEIGHT:
+            elif not pay_id and not fees_required():
                 work.append(e)
             # else: payment failed or unpaid after bootstrap -> dropped, earns nothing
-        if not work:
+        if not work and not SEAL_EMPTY_BLOCKS:
             # Undo what was applied; transactions that failed stay discarded.
             failed = (set(snap[3]) | set(snap[5])) - included - set(_mempool) - set(_htlc_pool)
             _restore_locked(snap)
@@ -2195,8 +2255,10 @@ def _sealer_loop() -> None:
             continue
         try:
             block = seal_block()
-            if block:
+            if block and block["pouw"]["work"]:
                 print(f"[chain] sealed block {block['height']}: {len(block['pouw']['work'])} job(s)")
+            elif block and len(block["tx"]) > 1:  # a heartbeat with nothing in it stays quiet
+                print(f"[chain] sealed block {block['height']}: no jobs, {len(block['tx']) - 1} transaction(s)")
         except Exception as exc:  # noqa: BLE001
             print(f"[chain] seal failed: {exc}")
 
@@ -2329,11 +2391,12 @@ def get_block(ref: str) -> dict[str, Any]:
                 "block": b, "txids": txids}
 
 
-# Coins issued by the schedule up to a height, kept incrementally: (height, atoms).
+# Coins issued by the schedule up to a work height, kept incrementally: (work height, atoms).
 _emitted_mark: tuple[int, int] = (0, 0)
 
 
 def _emitted_atoms_locked(height: int) -> int:
+    """The schedule's rewards for work heights 1..height (blocks without jobs have none)."""
     global _emitted_mark
     h, total = _emitted_mark
     if height < h:
@@ -2368,7 +2431,8 @@ def supply() -> dict[str, Any]:
     `exists` is every coin on chain now: spendable balances plus coins in open
     swap locks, validator deposits (active and on their way out) and mining
     pay held until its checks end. `scheduled` is the most the emission
-    schedule allows up to the tip; `minted` is what the coinbases actually
+    schedule allows up to the tip's work height (the schedule counts only
+    blocks with jobs; a block without one mints nothing); `minted` is what the coinbases actually
     issued (less from REWARD_BY_WORK_FROM_HEIGHT, when a block carries less
     than the median work); `unminted` = scheduled - minted, never issued;
     `removed` = minted - exists, the coins burned (fees, burns on jobs,
@@ -2383,10 +2447,12 @@ def supply() -> dict[str, Any]:
             "held_mining_pay": sum(int(e["atoms"]) for e in _held_pay),
         }
         exists = spendable + sum(locked.values())
-        scheduled = _emitted_atoms_locked(tip)
+        worked = _work_window.work_height
+        scheduled = _emitted_atoms_locked(worked)
         minted = _minted_atoms_locked(tip)
     return {
         "height": tip,
+        "work_height": worked,
         "exists_atoms": exists,
         "spendable_atoms": spendable,
         "locked_atoms": locked,
@@ -2395,7 +2461,7 @@ def supply() -> dict[str, Any]:
         "unminted_atoms": scheduled - minted,
         "removed_atoms": minted - exists,
         "exists_coins": exists / 100_000_000,
-        "next_block_reward_atoms": reward_atoms(tip + 1),  # at most; scaled by work
+        "next_block_reward_atoms": reward_atoms(worked + 1),  # at most; scaled by work, 0 without jobs
     }
 
 
@@ -2806,39 +2872,102 @@ def _requeue_locked(pools: tuple, replaced: list[dict[str, Any]]) -> dict[str, i
     return back
 
 
-def _sync_from(peer_url: str, http: Any = None) -> dict[str, Any]:
-    """Fetch a peer's chain and adopt it if it is longer and fully valid (see /sync)."""
+def _fetch_chain(peer_url: str, http: Any = None) -> list[dict[str, Any]]:
+    """A peer's whole chain, oldest first, fetched MAX_BLOCKS_PER_REQUEST at a
+    time (newest page first, `before` paging back to genesis)."""
     import httpx
 
-    url, params = f"{peer_url.rstrip('/')}/blocks", {"limit": MAX_BLOCKS_PER_REQUEST}
+    url = f"{peer_url.rstrip('/')}/blocks"
+    newest_first: list[dict[str, Any]] = []
+    before: int | None = None
+
+    def get(client: Any, params: dict[str, Any]) -> Any:
+        resp = client.get(url, params=params, timeout=30.0)
+        resp.raise_for_status()
+        return resp.json().get("blocks", [])
+
+    def pages(client: Any) -> None:
+        nonlocal before
+        while True:
+            params: dict[str, Any] = {"limit": MAX_BLOCKS_PER_REQUEST}
+            if before is not None:
+                params["before"] = before
+            page = get(client, params)
+            if not page:
+                return
+            lowest = int(page[-1].get("height", -1))
+            # Each page must pick up exactly where the last one stopped and go
+            # down one height at a time, so the pages join into one chain.
+            top = int(page[0].get("height", -1)) if before is None else before - 1
+            if [int(b.get("height", -1)) for b in page] != list(range(top, top - len(page), -1)) or lowest < 0:
+                raise HTTPException(400, "peer's block pages don't go back one height at a time")
+            newest_first.extend(page)
+            if lowest <= 0:
+                return
+            before = lowest
+
     if http is None:
         with httpx.Client(timeout=30.0) as client:
-            resp = client.get(url, params=params)
+            pages(client)
     else:
-        resp = http.get(url, params=params, timeout=30.0)
-    resp.raise_for_status()
-    remote = list(reversed(resp.json().get("blocks", [])))  # oldest → newest
+        pages(http)
+    return list(reversed(newest_first))
 
+
+def _chain_work_since(chain: list[dict[str, Any]], common: int) -> int:
+    """Work units in the blocks of `chain` (indexed by height) above `common`."""
+    return sum(block_work_units(b) for b in chain[common + 1:])
+
+
+def _sync_from(peer_url: str, http: Any = None, upstream: bool = False) -> dict[str, Any]:
+    """Fetch a peer's chain and adopt it if fork choice prefers it and it is
+    fully valid (see /sync).
+
+    Fork choice (docs/BLOCKS-WITHOUT-JOBS.md): the chain with more work units
+    since the two split wins, however long either is. A chain that only adds
+    blocks on top of ours (it holds our tip) is taken when it is longer, so a
+    node keeps up with the blocks without jobs a sealer makes. A fork with the
+    same work is refused: blocks without jobs cost nothing to make, so a
+    longer run of them must never replace ours.
+
+    `upstream`: the peer is this follower's UPSTREAM_URL, its one source of
+    truth. A longer same-work fork from it is taken, so a follower can't be
+    stranded when its upstream re-seals heights the follower already holds
+    (a restored or re-synced upstream); past MAX_REORG_BLOCKS that would be
+    for good. More work still wins either way, and a lighter chain never does.
+    """
+    remote = _fetch_chain(peer_url, http)  # oldest → newest
     if not remote:
         raise HTTPException(400, "peer returned no blocks")
 
     with _chain_lock:
         local_height = _blocks[-1]["height"]
         remote_height = remote[-1]["height"]
-        if remote_height <= local_height:
-            return {
-                "synced": False,
-                "reason": "local tip is equal or ahead",
-                "local_height": local_height,
-                "remote_height": remote_height,
-            }
         if remote[0]["hash"] != _blocks[0]["hash"]:
             raise HTTPException(400, "genesis mismatch; refusing sync")
-        # Finality: never replace more than MAX_REORG_BLOCKS of our own chain.
         common = 0
         while (common + 1 <= local_height and common + 1 < len(remote)
                and remote[common + 1].get("hash") == _blocks[common + 1]["hash"]):
             common += 1
+        local_work = _chain_work_since(_blocks, common)
+        try:
+            remote_work = _chain_work_since(remote, common)
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise HTTPException(400, "peer chain has a malformed work entry") from exc
+        longer = remote_height > local_height
+        extends = common == local_height and longer
+        tie_to_upstream = upstream and longer and remote_work == local_work
+        if not extends and not tie_to_upstream and remote_work <= local_work:
+            return {
+                "synced": False,
+                "reason": "the local chain has as much work or more" if common < local_height
+                          else "local tip is equal or ahead",
+                "local_height": local_height,
+                "remote_height": remote_height,
+                "local_work": local_work,
+                "remote_work": remote_work,
+            }
+        # Finality: never replace more than MAX_REORG_BLOCKS of our own chain.
         if local_height - common > MAX_REORG_BLOCKS:
             raise HTTPException(
                 409, f"peer chain forks {local_height - common} blocks back; the limit is {MAX_REORG_BLOCKS}")
@@ -2912,13 +3041,19 @@ def follow_once(http: Any = None) -> dict[str, Any]:
     else:
         h = http.get(f"{UPSTREAM_URL}/health", timeout=15.0)
     h.raise_for_status()
-    remote_height = int(h.json().get("height", -1))
+    info = h.json()
+    remote_height = int(info.get("height", -1))
+    remote_work = int(info.get("chain_work", -1))
     _check_upstream_consensus(http)
     with _chain_lock:
         local_height = _blocks[-1]["height"]
-    if remote_height <= local_height:
+        local_hash = _blocks[-1]["hash"]
+        local_work = _work_window.total_work
+    # Fetch only when the upstream may be ahead: longer, or carrying more work
+    # (a shorter chain with more work wins fork choice).
+    if info.get("bestblockhash") == local_hash or (remote_height <= local_height and remote_work <= local_work):
         return {"synced": False, "local_height": local_height, "remote_height": remote_height}
-    return _sync_from(UPSTREAM_URL, http)
+    return _sync_from(UPSTREAM_URL, http, upstream=True)
 
 
 _consensus_checked = False

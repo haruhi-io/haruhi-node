@@ -368,7 +368,8 @@ def rank_miners(chain_url: str, gateways: list[str], model: str, job_id: str, cl
             if o.get("payout_address"):
                 serving.add(o["payout_address"])
     weights = {a: int(w) for a, w in (pool.get("weights") or {}).items() if a in serving and int(w) > 0}
-    return weighted_rank(weights, f"miner|{pool['hash']}|{job_id}", len(weights))
+    # The tip's draw seed, which its sealer can't grind (the hash from older nodes).
+    return weighted_rank(weights, f"miner|{pool.get('seed') or pool['hash']}|{job_id}", len(weights))
 
 
 def find_job_height(chain_url: str, job_id: str, client: httpx.Client, depth: int = 2000) -> int | None:

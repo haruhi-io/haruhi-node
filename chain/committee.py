@@ -127,6 +127,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
+from chain.sealers import SealerBook, draw_seed
 from proto.draw import weighted_rank
 from proto.schemas import canonical_job_params, job_accepted, job_inner_commitment
 from proto.signing import reveal_signed_ok
@@ -277,6 +278,7 @@ class ValidatorWindow:
         # (height, hash, work added, work dropped, deposits before, model work added, model work
         # dropped) for the last `keep` blocks
         self._recent: deque[tuple] = deque()
+        self.sealers = SealerBook()  # registered sealer keys and hash chains (chain/sealers.py)
 
     def push_block(self, block: dict[str, Any]) -> None:
         h = int(block.get("height", 0))
@@ -307,7 +309,10 @@ class ValidatorWindow:
                 self._bonded[a] = new
             else:
                 self._bonded.pop(a, None)
-        self._recent.append((h, block.get("hash", ""), added, dropped, before, madded, mdropped))
+        self.sealers.apply(block)
+        # The draw seed, not the hash, once sealers sign (chain/sealers.py).
+        seed = draw_seed(block) if block.get("hash") else ""
+        self._recent.append((h, seed, added, dropped, before, madded, mdropped))
         while len(self._recent) > self.keep:
             self._recent.popleft()
 
@@ -315,6 +320,7 @@ class ValidatorWindow:
         return self._recent[-1][0] if self._recent else -1
 
     def hash_at(self, height: int) -> str | None:
+        """The draw seed of block `height` (its hash before SEALERS_FROM_HEIGHT)."""
         for entry in self._recent:
             if entry[0] == height:
                 return entry[1]
@@ -377,6 +383,7 @@ class ValidatorWindow:
         w._mtotals = dict(self._mtotals)
         w._bonded = dict(self._bonded)
         w._recent = deque((e[0], e[1], *(dict(x) for x in e[2:])) for e in self._recent)
+        w.sealers = self.sealers.copy()
         return w
 
 

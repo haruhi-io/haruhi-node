@@ -44,6 +44,20 @@ from wallet.htlc import (
     verify_release,
 )
 from haruhi_wallet.tx import TransferTx, verify_transfer
+from chain.sealers import (
+    RANK_REORG_BLOCKS,
+    SEAL_ROTATE_AFTER_BLOCKS,
+    SEAL_BACKOFF_S,
+    SEALERS_FROM_HEIGHT,
+    chain_secret,
+    check_sealer,
+    draw_seed,
+    hash_steps,
+    next_seed,
+    rank_of,
+    ranking_pool,
+    sealer_digest,
+)
 from chain.committee import (
     DISPUTE_WINDOW_BLOCKS,
     FOUNDER_CAP_FROM_HEIGHT,
@@ -83,7 +97,7 @@ from chain.committee import (
     verify_spot,
 )
 from wallet.bond import BondTx, verify_bond
-from proto.signing import miner_auth_ok, release_message, verify as verify_sig
+from proto.signing import miner_auth_ok, release_message, seal_message, sign_with, verify as verify_sig
 from proto.trace import MAX_TRACE_TOKENS, valid_job_id
 
 NETWORK = os.getenv("NETWORK", "regtest")
@@ -122,6 +136,16 @@ MAX_REORG_BLOCKS = int(os.getenv("MAX_REORG_BLOCKS", "100"))
 # or at or below a checkpoint this node holds, can't be replaced by any sync.
 FINALITY_BLOCKS = MAX_REORG_BLOCKS + 1
 MAX_FUTURE_S = int(os.getenv("MAX_BLOCK_FUTURE_S", "120"))
+# Once sealers are ranked, a block dated ahead would let a lower rank take its
+# slot early (chain/sealers.py), so the tolerance is kept well under
+# SEAL_BACKOFF_S. Sealing nodes need a synchronised clock (NTP).
+SEALED_FUTURE_S = int(os.getenv("SEALED_BLOCK_FUTURE_S", "5"))
+
+
+def _dated_too_late(block: dict[str, Any], now: float) -> bool:
+    """Whether a peer's block is dated further ahead than this node accepts."""
+    ahead = SEALED_FUTURE_S if int(block.get("height", 0)) >= SEALERS_FROM_HEIGHT else MAX_FUTURE_S
+    return int(block.get("time", 0)) > now + ahead
 CHAIN_ADMIN_KEY = os.getenv("CHAIN_ADMIN_KEY", "")
 PEER_ID = os.getenv("PEER_ID", f"node-{uuid.uuid4().hex[:8]}")
 # Append-only block log (one JSON block per line). Empty = in-memory only.
@@ -575,7 +599,7 @@ def _noreveal_for(height: int, chain: list[dict[str, Any]] | None = None,
     j = _reveal_window(height)
     if j < max(1, SPOT_CHECK_FROM_HEIGHT):
         return None
-    jobs = unrevealed(chain[j], chain[j + 1]["hash"], _revealed if revealed is None else revealed)
+    jobs = unrevealed(chain[j], draw_seed(chain[j + 1]), _revealed if revealed is None else revealed)
     if not jobs:
         return None
     return {"job_height": j, "jobs": jobs, "slashed": sorted({addr for _, addr in jobs})}
@@ -610,7 +634,7 @@ def _check_reveal_tx(r: Any, height: int, chain: list[dict[str, Any]] | None = N
             return "no job with that id in that block"
         if is_pruned(entry):
             return "that job's signatures are pruned"
-        return verify_reveal(r, entry, chain[j + 1]["hash"])
+        return verify_reveal(r, entry, draw_seed(chain[j + 1]))
     except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError) as exc:
         return f"malformed reveal: {exc}"
 
@@ -870,10 +894,10 @@ def _check_dispute(d: dict[str, Any], height: int, chain: list[dict[str, Any]] |
             if height - jh >= PAY_HOLD_BLOCKS:
                 return "too late: a logit check must settle while the job's pay is still held", []
             # The miner is the accused; the validators that voted may check too.
-            panel, weights, needed = spot_panel(vw, ph, chain[jh + 1]["hash"], entry, d["beneficiary"])
-            return verify_spot(d, entry, panel, chain[jh + 1]["hash"], weights, needed)
+            panel, weights, needed = spot_panel(vw, ph, draw_seed(chain[jh + 1]), entry, d["beneficiary"])
+            return verify_spot(d, entry, panel, draw_seed(chain[jh + 1]), weights, needed)
         exclude = {v["validator_id"] for v in entry.get("votes") or []} | {entry["payout_address"], d["beneficiary"]}
-        panel = draw_committee(pool, ph, chain[jh + 1]["hash"], entry["job_commitment"], exclude=exclude, audit=True)
+        panel = draw_committee(pool, ph, draw_seed(chain[jh + 1]), entry["job_commitment"], exclude=exclude, audit=True)
         return verify_audit(d, entry, panel)
     except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError) as exc:
         return f"malformed dispute: {exc}", []
@@ -1116,9 +1140,19 @@ def _link_ok(prev: dict[str, Any], block: dict[str, Any], seen_jobs: set[str] | 
                 return False
         elif salt:
             return False
+        if height >= SEALERS_FROM_HEIGHT:
+            if not isinstance(block.get("sealer"), dict):
+                return False
+            sdigest = sealer_digest(block["sealer"])
+        elif "sealer" in block or "sealer_sig" in block:
+            return False
+        else:
+            sdigest = ""
         if block.get("hash") != _block_hash(
-            height, prev["hash"], pouw.get("work_root", ""), tx_root(txs), int(block["time"]), salt
+            height, prev["hash"], pouw.get("work_root", ""), tx_root(txs), int(block["time"]), salt, sdigest
         ):
+            return False
+        if sdigest and check_sealer(block, prev, vwindow or _vwindow, BLOCK_INTERVAL_S):
             return False
         if not isinstance(work, list) or pouw.get("work_root") != block_work_root(work):
             return False
@@ -1425,12 +1459,16 @@ def tx_root(txs: list[dict[str, Any]]) -> str:
     ).hexdigest()
 
 
-def _block_hash(height: int, prev: str, work_root: str, txs_root: str, t: int, salt: str = "") -> str:
+def _block_hash(height: int, prev: str, work_root: str, txs_root: str, t: int, salt: str = "",
+                sealer: str = "") -> str:
     """`salt`: random bytes the sealer adds from SPOT_CHECK_FROM_HEIGHT on.
     Spot checks are selected by this hash, and without the salt whoever
-    submits last could try transactions until its own job isn't picked."""
+    submits last could try transactions until its own job isn't picked.
+    `sealer`: the digest of the block's sealer fields from SEALERS_FROM_HEIGHT
+    (chain/sealers.py); the sealer signs the hash, so it covers them."""
     return hashlib.sha256(
-        f"{height}:{prev}:{t}:{work_root}:{txs_root}{':' + salt if salt else ''}".encode()).hexdigest()
+        f"{height}:{prev}:{t}:{work_root}:{txs_root}{':' + salt if salt else ''}"
+        f"{':' + sealer if sealer else ''}".encode()).hexdigest()
 
 
 # UPnP: main() sets _POUW_UPNP_AUTO so only a real node run touches the router
@@ -1477,6 +1515,8 @@ def startup() -> None:
             if done["pruned_jobs"]:
                 print(f"[chain] pruned the signatures of {done['pruned_jobs']} job(s) up to height {done['upto']}")
     _ensure_zmq()
+    if AUTO_SEAL:
+        _sealer_identity()  # load now, so the log shows the key and addresses at start
     global _sealer_started
     if not _sealer_started:
         _sealer_started = True
@@ -1512,7 +1552,7 @@ def health() -> dict[str, Any]:
         "reachable": peers.self_reachable,
         "upnp": _upnp_status()["state"],
         # Followers seal nothing; they adopt and forward to this upstream.
-        "sealing": AUTO_SEAL,
+        "sealing": AUTO_SEAL and (_blocks[-1]["height"] + 1 < SEALERS_FROM_HEIGHT or bool(_sealer_identity())),
         "follows": UPSTREAM_URL or None,
     }
 
@@ -1543,6 +1583,9 @@ _COMMITTEE_SETTINGS = {
     "MINER_BOND_ATOMS": "MINER_BOND_ATOMS", "FOUNDER_CAP_FROM_HEIGHT": "FOUNDER_CAP_FROM_HEIGHT",
     "FOUNDER_CAP_PERCENT": "FOUNDER_CAP_PERCENT",
 }
+# Sealer rules (chain/sealers.py), read from that module.
+_SEALER_SETTINGS = ("SEALERS_FROM_HEIGHT", "SEAL_BACKOFF_S", "ANCHOR_DELAY_BLOCKS", "RANK_REORG_BLOCKS",
+                    "SEAL_ROTATE_AFTER_BLOCKS")
 _CONSENSUS_RAW = ("BOOTSTRAP_VALIDATORS", "FOUNDER_ADDRESSES")
 CONSENSUS_NOT_COMPARED = ("CHECKPOINTS",)
 
@@ -1558,6 +1601,10 @@ def consensus_settings() -> dict[str, str]:
         out[name] = str(g[name])
     for env, attr in _COMMITTEE_SETTINGS.items():
         out[env] = str(getattr(committee_mod, attr))
+    import chain.sealers as sealers_mod
+
+    for name in _SEALER_SETTINGS:
+        out[name] = str(getattr(sealers_mod, name))
     out["LOGIT_TOLERANCE"] = repr(trace_mod.LOGIT_TOLERANCE)
     out["LOGIT_MEAN_TOLERANCE"] = repr(trace_mod.LOGIT_MEAN_TOLERANCE)
     for name in _CONSENSUS_RAW:
@@ -1888,6 +1935,7 @@ def work_pool() -> dict[str, Any]:
         return {
             "height": h,
             "hash": tip["hash"],
+            "seed": draw_seed(tip),  # what draws are seeded by (the hash before sealers sign)
             "weights": _vwindow.weights_at(h) or {},
             "bonded": _vwindow.bonded_at(h) or {},
             "bond_required": h >= VALIDATOR_BOND_FROM_HEIGHT,
@@ -1981,7 +2029,7 @@ def work_job(job_id: str) -> dict[str, Any]:
         tip = _blocks[-1]["height"]
         spot: dict[str, Any] = {"known": tip >= height + 1, "selected": False}
         if spot["known"]:
-            nxt = _blocks[height + 1]["hash"]
+            nxt = draw_seed(_blocks[height + 1])
             spot["selected"] = height >= SPOT_CHECK_FROM_HEIGHT and spot_selected(entry, nxt)
             if spot["selected"]:
                 # `revealed`: in a block. `pending`: accepted, waiting for the
@@ -2022,7 +2070,7 @@ def audit_committee(job_height: int, job_id: str, beneficiary: str, kind: str = 
                       if e["job_id"] == job_id), None) if 1 <= job_height <= tip else None
         positions: list[int] = []
         if kind == "spot" and entry is not None and entry.get("trace_len") and job_height + 1 <= tip:
-            positions = spot_positions(entry, _blocks[job_height + 1]["hash"])
+            positions = spot_positions(entry, draw_seed(_blocks[job_height + 1]))
         probe = {"kind": kind, "job_height": job_height, "job_id": job_id, "beneficiary": beneficiary,
                  "pool_height": tip, "votes": []}
         err, _ = _check_dispute(probe, tip + 1)
@@ -2031,10 +2079,10 @@ def audit_committee(job_height: int, job_id: str, beneficiary: str, kind: str = 
             raise HTTPException(400, err)
         weights, needed = None, 0
         if kind == "spot":
-            panel, weights, needed = spot_panel(_vwindow, tip, _blocks[job_height + 1]["hash"], entry, beneficiary)
+            panel, weights, needed = spot_panel(_vwindow, tip, draw_seed(_blocks[job_height + 1]), entry, beneficiary)
         else:
             exclude = {v["validator_id"] for v in entry.get("votes") or []} | {entry["payout_address"], beneficiary}
-            panel = draw_committee(_vwindow.pool_at(tip), tip, _blocks[job_height + 1]["hash"],
+            panel = draw_committee(_vwindow.pool_at(tip), tip, draw_seed(_blocks[job_height + 1]),
                                    entry["job_commitment"], exclude=exclude, audit=True)
         return {
             "kind": kind,
@@ -2155,6 +2203,115 @@ def _entry_txid(entry: dict[str, Any]) -> str:
     return ""
 
 
+# Sealer identity (chain/sealers.py): a wallet key that holds no coins, and
+# the pool addresses that authorised it (`python -m wallet authorize-sealer`).
+SEALER_WALLET = os.getenv("SEALER_WALLET", "")
+SEALER_LABEL = os.getenv("SEALER_LABEL", "sealer")
+SEALER_AUTH = os.getenv("SEALER_AUTH", "")  # "auth_pubkey:auth_sig,..." one per address
+SEAL_CHAIN_LENGTH = int(os.getenv("SEAL_CHAIN_LENGTH", "100000"))  # reveals per registration
+_sealer_id: tuple[Any, dict[str, tuple[str, str]]] | None = None
+_sealer_loaded = False
+_SEAL_CHAIN_STEP = 1024  # hash-chain values kept: one in this many
+_seal_chain_cache: dict[tuple[str, int, int], list[str]] = {}
+
+
+def set_sealer_identity(keypair: Any, auths: dict[str, tuple[str, str]] | None = None) -> None:
+    """Seal with `keypair` for its own address and for each address in `auths`
+    (address -> (auth_pubkey, auth_sig)). Tests and operators' scripts."""
+    global _sealer_id, _sealer_loaded
+    from proto.signing import validator_address
+
+    table = {validator_address(keypair.public_key_hex): ("", "")}
+    table.update(auths or {})
+    _sealer_id, _sealer_loaded = (keypair, table), True
+    _seal_chain_cache.clear()
+
+
+def _sealer_identity() -> tuple[Any, dict[str, tuple[str, str]]] | None:
+    global _sealer_loaded
+    if _sealer_loaded or not SEALER_WALLET:
+        return _sealer_id
+    _sealer_loaded = True
+    from haruhi_wallet.store import WalletStore
+    from proto.signing import sealer_auth_ok, validator_address
+
+    store = WalletStore(SEALER_WALLET)
+    if SEALER_LABEL not in {a.label for a in store.accounts}:
+        print(f"[chain] created sealer key {store.create(SEALER_LABEL).address} in {SEALER_WALLET}")
+    kp = store.keypair(SEALER_LABEL)
+    auths: dict[str, tuple[str, str]] = {}
+    for item in (x.strip() for x in SEALER_AUTH.split(",") if x.strip()):
+        pub, _, sig = item.partition(":")
+        addr = validator_address(pub) if pub else ""
+        if addr and sealer_auth_ok(kp.public_key_hex, addr, pub, sig):
+            auths[addr] = (pub, sig)
+        else:
+            print(f"[chain] SEALER_AUTH entry for {addr or '?'} doesn't authorise this sealer key; ignored")
+    set_sealer_identity(kp, auths)
+    print(f"[chain] sealer key (for `python -m wallet authorize-sealer --sealer-key`): {kp.public_key_hex}")
+    print(f"[chain] sealing for {sorted(_sealer_id[1])}")
+    return _sealer_id
+
+
+def _seal_chain_value(key: Any, address: str, epoch: int, n: int, k: int) -> str:
+    """SHA256^k(secret) for this key's hash chain at (`address`, `epoch`),
+    0 <= k <= n, from checkpoints kept every _SEAL_CHAIN_STEP values."""
+    marks = _seal_chain_cache.get((address, epoch, n))
+    if marks is None:
+        x = chain_secret(key.private_key, address, epoch)
+        marks = [x]
+        for _ in range(n // _SEAL_CHAIN_STEP):
+            x = hash_steps(x, _SEAL_CHAIN_STEP)
+            marks.append(x)
+        _seal_chain_cache[(address, epoch, n)] = marks
+    i = k // _SEAL_CHAIN_STEP
+    return hash_steps(marks[i], k - i * _SEAL_CHAIN_STEP)
+
+
+def _sealer_plan_locked(height: int, prev: dict[str, Any], t: int) -> dict[str, Any] | None:
+    """The sealer fields for block `height` sealed at `t` by this node, or
+    None if it holds no ranked address or its best rank's slot hasn't come."""
+    ident = _sealer_identity()
+    if not ident:
+        return None
+    key, auths = ident
+    pool = ranking_pool(_vwindow, height)
+    prev_seed = draw_seed(prev)
+    ranked = sorted((r, a) for a in auths if (r := rank_of(pool, prev_seed, height, a)) is not None)
+    for rank, address in ranked:  # best rank first: its slot opens first
+        if t < int(prev["time"]) + BLOCK_INTERVAL_S + rank * SEAL_BACKOFF_S:
+            return None
+        sealer = _sealer_fields_locked(key, auths, address, rank, height, prev_seed)
+        if sealer is not None:
+            return {"sealer": sealer, "key": key}
+    return None
+
+
+def _sealer_fields_locked(key: Any, auths: dict[str, tuple[str, str]], address: str, rank: int,
+                          height: int, prev_seed: str) -> dict[str, Any] | None:
+    """This node's sealer fields for `address` at `height`, or None if it can't
+    seal for it yet (another key's chain is live there and not old enough to replace)."""
+    st = _vwindow.sealers.get(address)
+    ours = (st is not None and st.pubkey == key.public_key_hex and st.used < st.n
+            and _seal_chain_value(key, address, st.epoch, st.n, st.n - st.used) == st.target)
+    reg, reveal = None, ""
+    if not ours:
+        if st is not None and st.due(height) and height < st.reg_height + SEAL_ROTATE_AFTER_BLOCKS:
+            return None
+        epoch = st.epoch + 1 if st is not None else 0
+        auth_pub, auth_sig = auths[address]
+        n = max(1, min(SEAL_CHAIN_LENGTH, 10**6))
+        reg = {"pubkey": key.public_key_hex, "auth_pubkey": auth_pub, "auth_sig": auth_sig,
+               "anchor": _seal_chain_value(key, address, epoch, n, n), "n": n, "epoch": epoch}
+    elif st.due(height):
+        reveal = _seal_chain_value(key, address, st.epoch, st.n, st.n - st.used - 1)
+    return {"address": address, "rank": rank, "reveal": reveal,
+            "seed": next_seed(prev_seed, reveal), "reg": reg}
+
+
+
+
+
 def seal_block(now: float | None = None) -> dict[str, Any] | None:
     """Seal one block, if the interval has passed. Else None.
 
@@ -2172,6 +2329,11 @@ def seal_block(now: float | None = None) -> dict[str, Any] | None:
         if t < _next_seal_at_locked():
             return None
         height = tip["height"] + 1
+        plan = None
+        if height >= SEALERS_FROM_HEIGHT:
+            plan = _sealer_plan_locked(height, tip, t)
+            if plan is None:
+                return None  # not a sealer, or not this rank's slot yet
         # Snapshot so a block with no payable work leaves state untouched.
         # Every job must pass the same proof check other nodes will run on this
         # block (a seed that grew too old, work queued before activation, a
@@ -2231,7 +2393,9 @@ def seal_block(now: float | None = None) -> dict[str, Any] | None:
         txs.extend(entries)
         wroot = block_work_root(work)
         salt = secrets.token_hex(16) if height >= SPOT_CHECK_FROM_HEIGHT else ""
-        bhash = _block_hash(height, tip["hash"], wroot, tx_root(txs), t, salt)
+        sealer = plan["sealer"] if plan else None
+        bhash = _block_hash(height, tip["hash"], wroot, tx_root(txs), t, salt,
+                            sealer_digest(sealer) if sealer else "")
         # Attach height onto the history entries this block added.
         for row in _tx_index[index_mark:]:
             row["height"] = height
@@ -2248,6 +2412,9 @@ def seal_block(now: float | None = None) -> dict[str, Any] | None:
         }
         if salt:
             block["salt"] = salt
+        if sealer:
+            block["sealer"] = sealer
+            block["sealer_sig"] = sign_with(plan["key"], seal_message(bhash))[1]
         _append_block_log(block)  # durable before it counts
         _blocks.append(block)
         _credit_coinbase_locked(outputs, height)
@@ -2366,6 +2533,7 @@ def _block_summary(b: dict[str, Any]) -> dict[str, Any]:
         "tokens_generated": sum(int(e.get("tokens_generated") or 0) for e in work),
         "models": sorted({e.get("model_id", "") for e in work} - {""}),
         "reward_atoms": int(coinbase.get("value_atoms", 0)) if coinbase else 0,
+        "sealer_rank": (b.get("sealer") or {}).get("rank") if isinstance(b.get("sealer"), dict) else None,
     }
 
 
@@ -2993,9 +3161,9 @@ def _extend_locked(blocks: list[dict[str, Any]]) -> dict[str, Any]:
     window, vwindow = _work_window.copy(), _vwindow.copy()
     seen, disputed, revealed = set(validator.seen_job_ids), set(_disputed), set(_revealed)
     anchor = checkpoint_anchor(chain + blocks)
-    latest = time.time() + MAX_FUTURE_S
+    now = time.time()
     for block in blocks:
-        if int(block.get("time", 0)) > latest:
+        if _dated_too_late(block, now):
             raise HTTPException(400, f"peer block {block.get('height')} is dated in the future")
         if not _link_ok(chain[-1], block, seen, window, vwindow, chain, disputed, revealed, anchor):
             raise HTTPException(400, f"peer chain broken at height {block.get('height')}")
@@ -3078,6 +3246,18 @@ def _extend_from(peer_url: str, http: Any = None) -> dict[str, Any] | None:
     return {**result, "added": added}
 
 
+def _first_rank(chain: list[dict[str, Any]], common: int) -> tuple[float, str]:
+    """(sealer rank, hash) of the first block after the split (chain/sealers.py),
+    rank infinite for a block without one. The lower one wins a same-work fork.
+    The hash settles two blocks of one rank (one sealer signed both), so every
+    node picks the same one. Both are checked with the rest of the block
+    before the chain is adopted, so a made-up rank only gets a fork refused."""
+    block = chain[common + 1] if len(chain) > common + 1 and isinstance(chain[common + 1], dict) else {}
+    sealer = block.get("sealer")
+    rank = sealer.get("rank") if isinstance(sealer, dict) else None
+    return (float(rank) if isinstance(rank, int) and rank >= 0 else float("inf"), str(block.get("hash", "")))
+
+
 def _sync_from(peer_url: str, http: Any = None, upstream: bool = False) -> dict[str, Any]:
     """Fetch a peer's chain and adopt it if fork choice prefers it and it is
     fully valid (see /sync).
@@ -3088,6 +3268,11 @@ def _sync_from(peer_url: str, http: Any = None, upstream: bool = False) -> dict[
     node keeps up with the blocks without jobs a sealer makes. A fork with the
     same work is refused: blocks without jobs cost nothing to make, so a
     longer run of them must never replace ours.
+
+    From SEALERS_FROM_HEIGHT a same-work fork goes to the chain whose first
+    block after the split has the lower sealer rank, while our side of it is
+    at most RANK_REORG_BLOCKS long (docs/pouw.md "Who seals").
+    Two sealers that sealed the same height converge on the next poll.
 
     `upstream`: the peer is this follower's UPSTREAM_URL, its one source of
     truth. A longer same-work fork from it is taken, so a follower can't be
@@ -3120,7 +3305,11 @@ def _sync_from(peer_url: str, http: Any = None, upstream: bool = False) -> dict[
         longer = remote_height > local_height
         extends = common == local_height and longer
         tie_to_upstream = upstream and longer and remote_work == local_work
-        if not extends and not tie_to_upstream and remote_work <= local_work:
+        theirs, ours = _first_rank(remote, common), _first_rank(_blocks, common)
+        better_rank = (remote_work == local_work and common < local_height and len(remote) > common + 1
+                       and local_height - common <= RANK_REORG_BLOCKS
+                       and ours[0] != float("inf") and theirs < ours)
+        if not extends and not tie_to_upstream and not better_rank and remote_work <= local_work:
             return {
                 "synced": False,
                 "reason": "the local chain has as much work or more" if common < local_height
@@ -3141,13 +3330,13 @@ def _sync_from(peer_url: str, http: Any = None, upstream: bool = False) -> dict[
         disputed: set[str] = set()
         revealed: set[str] = set()
         prev_block = _genesis
-        latest = time.time() + MAX_FUTURE_S
+        now = time.time()
         # A peer may have pruned old signatures. Those blocks are accepted only
         # under one of this node's own checkpoints, and the whole chain must
         # pass (a failure anywhere refuses it), so the anchor is safe to use here.
         anchor = checkpoint_anchor(remote)
         for i, block in enumerate(remote[1:], start=1):
-            if int(block.get("time", 0)) > latest:
+            if _dated_too_late(block, now):
                 raise HTTPException(400, f"peer block {block.get('height')} is dated in the future")
             if not _link_ok(prev_block, block, seen, window, vwindow, remote[:i], disputed, revealed, anchor):
                 if _has_pruned(block) and block.get("height", 0) > anchor:
@@ -3388,11 +3577,50 @@ def poll_peers_once(http: Any = None) -> dict[str, Any]:
         with _chain_lock:
             tip = _blocks[-1]
             local_work = _work_window.total_work
-        ahead = (int(info.get("height", -1)) > tip["height"]
-                 or int(info.get("chain_work", -1)) > local_work)
-        if info.get("bestblockhash") != tip["hash"] and ahead and _queue_sync(url):
+        remote_height = int(info.get("height", -1))
+        ahead = remote_height > tip["height"] or int(info.get("chain_work", -1)) > local_work
+        if info.get("bestblockhash") == tip["hash"]:
+            continue
+        # Same height, other tip: worth fetching only if its fork would win on rank.
+        if (ahead or (remote_height == tip["height"] and _rank_fork_wins(url, http))) and _queue_sync(url):
             queued.append(url)
     return {"queued": queued}
+
+
+def _rank_fork_wins(url: str, http: Any = None) -> bool:
+    """From the peer's last few block summaries: does its fork split from ours
+    within RANK_REORG_BLOCKS, with a better-ranked first block? Saves fetching
+    a whole chain that fork choice would only refuse."""
+    import httpx
+
+    params = {"limit": RANK_REORG_BLOCKS + 1, "summary": True}
+    try:
+        if http is None:
+            with httpx.Client(timeout=10.0) as client:
+                r = client.get(f"{url}/blocks", params=params)
+        else:
+            r = http.get(f"{url}/blocks", params=params, timeout=10.0)
+        r.raise_for_status()
+        theirs = sorted((b for b in r.json().get("blocks") or [] if isinstance(b, dict)),
+                        key=lambda b: int(b.get("height", -1)))
+    except Exception:  # noqa: BLE001 - no answer: no reason to fetch
+        return False
+    with _chain_lock:
+        def ours_at(h: int) -> str | None:
+            return _blocks[h]["hash"] if 0 <= h < len(_blocks) else None
+
+        split = next((b for b in theirs if b.get("hash") != ours_at(int(b.get("height", -1)))), None)
+        if split is None:
+            return False
+        h = int(split.get("height", -1))
+        # The block before the split must be one we both hold, and seen here
+        # (or genesis): otherwise the fork goes back further than we fetched.
+        joined = h - 1 == 0 or any(int(x.get("height", -1)) == h - 1 and x.get("hash") == ours_at(h - 1)
+                                   for x in theirs)
+        if not joined or not 1 <= h <= _blocks[-1]["height"]:
+            return False
+        rank, ours = split.get("sealer_rank"), _first_rank(_blocks, h - 1)
+        return isinstance(rank, int) and ours[0] != float("inf") and (float(rank), str(split.get("hash"))) < ours
 
 
 def _peer_loop() -> None:

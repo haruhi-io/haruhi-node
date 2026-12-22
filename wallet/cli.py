@@ -348,6 +348,19 @@ def cmd_authorize_miner(args: argparse.Namespace) -> None:
     print(f"MINER_AUTH={pub}:{sig}")
 
 
+def cmd_authorize_sealer(args: argparse.Namespace) -> None:
+    """Let a sealing node's key seal blocks for this address
+    (docs/pouw.md "Who seals"), so the node never holds this address's key.
+    Prints an entry for the node's SEALER_AUTH (comma-separate several)."""
+    from proto.signing import sealer_auth_message, sign_with
+
+    store = _store(args.wallet)
+    acct = store.get(label=args.label)
+    pub, sig = sign_with(store.keypair(args.label), sealer_auth_message(args.sealer_key, acct.address))
+    print(f"# seals for {acct.address}")
+    print(f"SEALER_AUTH={pub}:{sig}")
+
+
 def cmd_history(args: argparse.Namespace) -> None:
     store = _store(args.wallet)
     address = args.address or store.get(label=args.label).address
@@ -522,6 +535,13 @@ def main(argv: list[str] | None = None) -> None:
     p_auth.add_argument("--node-key", required=True, dest="node_key",
                         help="The miner's node key (3,904 hex; it is in the miner's node.json as node_id)")
     p_auth.set_defaults(func=cmd_authorize_miner)
+
+    p_seal = sub.add_parser("authorize-sealer", help="Authorise a sealing node's key to seal blocks for this address")
+    _add_wallet_path(p_seal)
+    p_seal.add_argument("--label", default="default")
+    p_seal.add_argument("--sealer-key", required=True, dest="sealer_key",
+                        help="The sealing node's public key (3,968 hex; the node prints it at start)")
+    p_seal.set_defaults(func=cmd_authorize_sealer)
 
     p_hist = sub.add_parser("history", help="Show transfer history")
     _add_wallet_path(p_hist)

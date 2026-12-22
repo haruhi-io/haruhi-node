@@ -49,6 +49,17 @@ services:
       # logit trace. Needs signed work, and miners on a build that records
       # traces. MINER_BOND_ATOMS > 0 makes mining need a deposit (default: none).
       SPOT_CHECK_FROM_HEIGHT: ${SPOT_CHECK_FROM_HEIGHT:-1000000000000}
+      # Ranked sealers and the seed chain (docs/pouw.md "Who seals"). Off until
+      # set. This node seals with the key in SEALER_WALLET (it prints the key
+      # at start) for each address in SEALER_AUTH, entries from
+      # `python -m wallet authorize-sealer --sealer-key <key>`, comma-separated.
+      SEALERS_FROM_HEIGHT: ${SEALERS_FROM_HEIGHT:-1000000000000}
+      SEALER_WALLET: /data/sealer.json
+      SEALER_AUTH: ${SEALER_AUTH:-}
+      HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}"
+      # Peers (docs/FULL-NODE.md "Peers"): how they reach this node, and where to start.
+      PUBLIC_URL: ${PUBLIC_URL:-}
+      SEED_PEERS: ${SEED_PEERS:-}
       MINER_BOND_ATOMS: ${MINER_BOND_ATOMS:-0}
       # Founder cap (chain/committee.py, docs/validators.md): from this height
       # our addresses together (FOUNDER_ADDRESSES plus the bootstrap validators)
@@ -68,7 +79,7 @@ services:
       # Reward by work (docs/tokenomics.md): on a chain that predates it, the first height past the tip.
       REWARD_BY_WORK_FROM_HEIGHT: ${REWARD_BY_WORK_FROM_HEIGHT:-0}
       RPC_PASSWORD: ${RPC_PASSWORD:?set RPC_PASSWORD in .env}
-    volumes: [chain-data:/data]
+    volumes: [chain-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
 
   validator1: &validator
     <<: *node

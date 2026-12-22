@@ -136,11 +136,25 @@ Work does **not** mint a block on arrival. Since 2026-11-14:
 1. The gateway submits attested work to `POST /work/submit`. The node checks the attestation, the work root, replay, and that commitment and attestation agree on `payout_address` and `work_units`. Then it queues the work.
 2. The node seals **at most one block per `BLOCK_INTERVAL_S` (60 s)**, holding every queued job (up to `MAX_WORK_PER_BLOCK`). With no queued work it still seals one (`SEAL_EMPTY_BLOCKS`, on by default): a block without jobs mints nothing but confirms waiting transactions and keeps deadlines moving ([BLOCKS-WITHOUT-JOBS.md](BLOCKS-WITHOUT-JOBS.md)).
 3. The coinbase is exactly `emission(h)` at the block's work height `h` (blocks with work so far), scaled by work ([tokenomics.md](tokenomics.md) "Reward by work"), and split across payout addresses in proportion to work units. A block without jobs has a coinbase of 0. The split is deterministic: addresses sorted, floor shares, leftover atoms to the address with the most work (ties: the lowest address).
-4. Block hash = `SHA256(height:prev:time:work_root:tx_root)`, where `work_root` hashes the list of job work roots and `tx_root` hashes every transaction.
+4. Block hash = `SHA256(height:prev:time:work_root:tx_root[:salt][:sealer])`, where `work_root` hashes the list of job work roots and `tx_root` hashes every transaction.
 
 Every node re-checks all of this when it loads its log or syncs from a peer: the interval, every job's work root, no repeated job, and the exact split. So a doctored block is refused.
 
 Sending more jobs earns a **larger share of the same block**, never more blocks. Over an hour, one block a minute is the most anyone can mint.
+
+### Who seals
+
+From `SEALERS_FROM_HEIGHT` (off by default; [chain/sealers.py](../chain/sealers.py)) only a ranked sealer may make a block, so several nodes can seal one chain:
+
+- **Sealer set.** The validator pool at `h - COMMITTEE_SEED_MAX_AGE` (addresses with recent work, and a deposit once bonds are on), with the bootstrap validators filling in below three members and the per-address cap from ten. It is ranked for each height with the committees' weighted draw, seeded by the previous block's seed.
+- **Back-off.** Rank `r` may seal once `time >= prev.time + BLOCK_INTERVAL_S + r * SEAL_BACKOFF_S` (20 s). If the first sealer is down, the next one seals 20 s later.
+- **Sealer key.** A pool address authorises a separate sealer key once (`python -m wallet authorize-sealer --sealer-key <key>`). The node holds that key (`SEALER_WALLET`) and the authorisations (`SEALER_AUTH`), never the address's own key. Each block carries `sealer` = `{address, rank, reveal, seed, reg}`, and `sealer_sig`, the key's signature over the block hash (which covers the sealer fields).
+- **Seed chain.** A sealer's first block (`reg`) registers its key and an anchor `SHA256^n(secret)`. From `ANCHOR_DELAY_BLOCKS` (20) later, each block it seals reveals the next preimage, and `seed(h) = SHA256(seed(h-1) | reveal)`. Exactly one value passes, so a sealer can only seal or not seal. Every draw (committees, spot checks, audit panels, sealer ranks, a wallet's miner pick) uses the seed instead of the block hash, which the sealer chooses.
+- **Registering again.** A registration that replaces a live hash chain must carry that chain's due reveal, unless the old registration is at least `SEAL_ROTATE_AFTER_BLOCKS` (1,440) old, and its epoch must go up. Otherwise registering again would be a second way to pick the seed. The age limit lets a node that lost its sealer key start over within a day.
+- **Clock.** A block from `SEALERS_FROM_HEIGHT` on may be dated at most `SEALED_BLOCK_FUTURE_S` (5 s) ahead of the receiving node's clock, or a lower rank could date its block forward into its slot. Sealing nodes need a synchronised clock (NTP).
+- **Fork choice.** More signed work since the split wins. With the same work, the chain whose first block after the split has the lower rank wins (the lower hash, if one sealer signed both), while our side of the fork is at most `RANK_REORG_BLOCKS` (2) long. Otherwise each node keeps its own. A node polling a peer at its own height fetches the peer's chain only when the peer's last few block summaries show a fork that would win this way.
+
+Not built yet: slashing a sealer that signs two blocks at one height (today the lower hash simply wins).
 
 ## Paying for requests (on-chain)
 

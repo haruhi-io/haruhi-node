@@ -678,7 +678,8 @@ class SyncSafetyTests(_ChainEnv):
         with mock.patch.object(chain_node.time, "time", return_value=0.0):
             with self.assertRaises(HTTPException) as cm:
                 self.sync(other)
-        self.assertIn("future", cm.exception.detail)
+        # Refused by the date check, or first by the height cap derived from it.
+        self.assertRegex(cm.exception.detail, "future|no valid chain is past")
 
     def test_admin_key_guards_sync_and_connect(self) -> None:
         self.patch("CHAIN_ADMIN_KEY", "s3cret")

@@ -150,17 +150,17 @@ From `FEE_REQUIRED_FROM_HEIGHT` on (default 1440), **every job in a block must c
 - `fee_atoms >= burn_floor_per_unit(h) * work_units`, where **`burn_floor_per_unit(h) = ceil(emission(h) / median work units per block over the BURN_FLOOR_WINDOW_BLOCKS (1,440) blocks before h)`** ([chain/burn_floor.py](../chain/burn_floor.py)).
   - Why: someone faking requests at a per-unit burn `b`, against `U` honest units per block, profits only while `b < reward / U`. Measuring `U` from the chain keeps `b` on that line; fake work raises the median it is measured against, so faking breaks even at best. The median (not the mean) means a faker must inflate more than half the window to move it.
   - Empty window slots (a young chain) count as `BURN_FLOOR_WORK_TARGET` (default 1,000 units per block). Each height's floor depends only on earlier blocks, so a node replaying its log or syncing from a peer checks every payment against the same floor.
-  - Cost: users together burn about one block reward per block. At the bootstrap level that's 0.05 coin per work unit; the gateway charges at least twice the floor (`FEE_BURN_RATIO` 0.5) times the model's weight. `/work/pending` shows the live floor and median.
+  - Cost: users together burn about one block reward per block. At the bootstrap level that's 0.05 coin per work unit. The reference gateway charges at least the floor plus a 10% tip for the miner (`MINER_TIP_BPS` 1000), times the model's weight. `/work/pending` shows the live floor and median.
 - The payment's txid is stored on the work entry and committed in the block's work root. One payment pays for one job, and it must be in the same block.
-- If the payment fails when the block is sealed (funds spent, bad nonce), the job is dropped and earns nothing. A block whose jobs all fail is not sealed, and its state changes are undone.
+- If the payment fails when the block is sealed (funds spent, bad nonce), the job is dropped and earns nothing. If every job fails, the block still seals without jobs and mints nothing ([BLOCKS-WITHOUT-JOBS.md](BLOCKS-WITHOUT-JOBS.md)).
 
-Before that height nobody holds coins yet, so jobs may be unpaid (**bootstrap**). Every node enforces this when it replays its log or syncs: an unpaid job after the bootstrap height makes the block invalid, and so does a transfer that fails.
+Before that work height (blocks with jobs; blocks without jobs don't count) nobody holds coins yet, so jobs may be unpaid (**bootstrap**). Every node enforces this when it replays its log or syncs: an unpaid job after the bootstrap height makes the block invalid, and so does a transfer that fails.
 
 The mempool accepts sequential nonces from one address (balance checked against pending spends), so one address can send several transfers inside one block interval. `GET /wallet/nonce/{addr}` returns `next_nonce` and `pending_spend_atoms`.
 
 ### Who pays
 
-The gateway holds no wallet and pays nobody. Every job is paid by whoever asks, from their own wallet (self-pay, below): of the job's `charge`, `max(charge * FEE_BURN_RATIO, floor)` is burned and the rest goes to the miner. There are no API keys, accounts or deposits, and no free play money once fees are required.
+The gateway holds no wallet and pays nobody. Every job is paid by whoever asks, from their own wallet (self-pay, below): of the job's `charge`, the floor for its work is burned and the rest goes to the miner. The least charge is the floor plus `MINER_TIP_BPS` of it (1000 = 10%); a miner that asks more keeps the difference. There are no API keys, accounts or deposits, and no free play money once fees are required.
 
 During bootstrap (before `FEE_REQUIRED_FROM_HEIGHT`) nobody holds coins and the chain takes unpaid work, so `/v1/jobs` returns a free job (`"bootstrap": true`, `"payment": null`, price 0) and `/run` takes no payment. From that height on every job must be paid, and the chain enforces it.
 
@@ -263,7 +263,7 @@ A node syncing from a peer (`/sync`, `/connect`) checks every block: hashes, sig
 - **Checkpoints.** `CHECKPOINTS="height:hash,..."` pins known blocks; a chain that differs there is refused, on sync and when loading the log. Without one, someone could build a different history from genesis in which their own addresses did all the work and so sit on every committee. Set a checkpoint when signed work is switched on, and from time to time after. A new node trusts its checkpoints, as in most chains.
 - **Reorg limit and finality.** A sync may replace at most `MAX_REORG_BLOCKS` (100) of the node's own blocks, so a block with 101 confirmations is final ([WALLET.md](WALLET.md) "Finality"). It is a compared consensus setting. Transactions and work in replaced blocks, and everything that was waiting, are queued again if still valid on the new chain.
 - **No future blocks.** A block dated more than `MAX_BLOCK_FUTURE_S` (120 s) ahead is refused, so a chain can't be padded with blocks that haven't had time to exist.
-- **Admin key.** With `CHAIN_ADMIN_KEY` set, `/sync` and `/connect` need it in `X-Admin-Key`.
+- **Admin key.** With `CHAIN_ADMIN_KEY` set, `/connect`, and `/sync` from any URL that isn't a known peer, need it in `X-Admin-Key` ([FULL-NODE.md](FULL-NODE.md) "Peers").
 
 ### Block size and pruning
 

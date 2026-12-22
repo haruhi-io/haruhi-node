@@ -52,9 +52,9 @@ class QueueOrderTests(unittest.TestCase):
 
 class SplitTests(unittest.TestCase):
     def test_priority_is_burned_in_full(self) -> None:
-        to_miner, burn = split_charge(1_000_300, 10, 5_000, 0.5, extra_burn=300)
-        self.assertEqual((to_miner, burn), (500_000, 500_300))  # the miner's share is unchanged
-        self.assertEqual(split_charge(1_000_000, 10, 5_000, 0.5), (500_000, 500_000))
+        to_miner, burn = split_charge(55_300, 10, 5_000, extra_burn=300)
+        self.assertEqual((to_miner, burn), (5_000, 50_300))  # the miner's share is unchanged
+        self.assertEqual(split_charge(55_000, 10, 5_000), (5_000, 50_000))
 
 
 class GatewayPriorityTests(GatewayEnv):

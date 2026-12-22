@@ -41,7 +41,6 @@ from haruhi_wallet.tx import TransferTx
 
 ATOMS_PER_COIN = 100_000_000
 LEDGER_PATH = os.getenv("LEDGER_PATH", "data/rewards.db")
-FEE_BURN_RATIO = float(os.getenv("FEE_BURN_RATIO", "0.5"))
 USE_MARKET = os.getenv("USE_CAPACITY_MARKET", "1") not in ("0", "false", "False")
 # Used when a request names no model. Set it to whatever is reliably served
 # (the 8B at launch). Never the largest model by default.
@@ -350,7 +349,7 @@ def list_models() -> dict[str, Any]:
     floor_1k = None
     if orchestrator.chain.enabled:
         try:
-            floor_1k = min_charge_for(quoted_floor(orchestrator.chain.burn_rules()[0]), 1000, FEE_BURN_RATIO)
+            floor_1k = min_charge_for(quoted_floor(orchestrator.chain.burn_rules()[0]), 1000)
         except Exception:  # noqa: BLE001 - chain unreachable: list models without prices
             floor_1k = None
     data: list[dict[str, Any]] = [
@@ -828,7 +827,7 @@ def prepare_job(body: PrepareJobRequest) -> dict[str, Any]:
     market.refresh_offers()
     q = market.match(requested, body.max_tokens, budget, assign=True, require_payout=True,
                      require_sealing=sealed, miner_address=body.miner_address,
-                     floor_atoms=min_charge_for(floor, body.max_tokens, FEE_BURN_RATIO))
+                     floor_atoms=min_charge_for(floor, body.max_tokens))
     if not q.matched:
         raise HTTPException(
             status_code=_ERROR_STATUS.get(q.error, 503),
@@ -839,9 +838,9 @@ def prepare_job(body: PrepareJobRequest) -> dict[str, Any]:
         raise _self_pay_error(409, "self_transfer", "the chosen miner pays out to your own address; "
                               "the chain refuses a transfer to yourself")
     units = body.max_tokens * q.work_weight  # the most work the job can count as
-    charge = max(q.quote_atoms, min_charge_for(floor, units, FEE_BURN_RATIO))
+    charge = max(q.quote_atoms, min_charge_for(floor, units))
     priority = max(body.priority_atoms, int((body.priority_coins or 0) * ATOMS_PER_COIN))
-    to_miner, burn = split_charge(charge + priority, units, floor, FEE_BURN_RATIO, extra_burn=priority)
+    to_miner, burn = split_charge(charge + priority, units, floor, extra_burn=priority)
     burn = max(burn, min_fee)  # every transfer burns at least the chain's minimum fee
     total = to_miner + burn
     if bootstrap:

@@ -58,7 +58,7 @@ Reference implementation: [`chain/emission.py`](../chain/emission.py).
 
 - **On-chain tx fees** (transfers, locks, claims, refunds): **100% burned**, none to miners. Every tx carries at least `MIN_TX_FEE_ATOMS` (1000) ([chain/node.py](../chain/node.py)).
 - **Paid inference jobs** (from work height `FEE_REQUIRED_FROM_HEIGHT`, default 1440: the 1,440th block with work, blocks without jobs not counted): each job's payment must burn at least `burn_floor_per_unit(h) * work_units`. The floor adapts to real traffic: `reward(h) / median work units per block` over the last 1,440 blocks with work ("The adaptive burn floor" below). See [pouw.md](pouw.md) "Paying for requests".
-- **Gateway pricing:** the reference gateway prices each job so that the payer's transfer burns `max(charge * FEE_BURN_RATIO, floor)` (default ratio 0.5) and pays the rest to the miner. The payer signs it from their own wallet; the gateway holds no coins.
+- **Gateway pricing:** the reference gateway prices each job at the burn floor for its work plus a tip for the miner, `MINER_TIP_BPS` of the floor (default 1000 = 10%). The payer's transfer burns the floor and pays the rest to the miner; a miner that asks more than the least price keeps the difference. The burn is about what the job's work mints, so a payer gives back the coins their job creates, and the miner earns that mint from the block reward plus the tip. The payer signs it from their own wallet; the gateway holds no coins.
 - High inference volume increases burns, offsetting tail inflation.
 - Net issuance ≈ `tail_emission - burned_fees` (can be negative in high-usage epochs).
 
@@ -93,12 +93,14 @@ floor/unit(h) = ceil(reward(h) / median work units per block over the
 - **What it costs users:** together they burn about one block reward per block. Per token, that's expensive while demand is thin and cheap once it's heavy. On the testnet the job generator pays it from its own wallet, refilled from the frontier miners' own earnings (`deploy/home/refill-jobgen.sh`), so the coins go round.
 - `/work/pending` on the chain shows the live floor, the median and how full the window is.
 
-**What a request costs at the bootstrap level** (1,000 units per block, reward 50 HRH): the floor is 0.05 HRH per work unit, and the gateway charges twice that (it burns half, `FEE_BURN_RATIO` 0.5) times the weight:
+**What a request costs at the bootstrap level** (1,000 units per block, reward 50 HRH): the floor is 0.05 HRH per work unit, and the gateway charges that plus the miner's 10% tip (`MINER_TIP_BPS`), times the weight (2026-12-22; it was twice the floor before):
 
 | | Weight 1 (TinyLlama) | Weight 3 (8B) | Weight 11 (120B) |
 |---|---|---|---|
-| Per output token | 0.1 HRH | 0.3 HRH | 1.1 HRH |
-| A 96-token answer | ~9.6 HRH | ~29 HRH | ~106 HRH |
+| Per output token | 0.055 HRH | 0.165 HRH | 0.605 HRH |
+| A 96-token answer | ~5.3 HRH | ~16 HRH | ~58 HRH |
+
+The burn is signed before the job runs, so it covers `max_tokens`, not the tokens the answer uses: ask for about as many as you need.
 
 Prices scale with `1,000 / median work per block`: ten times the traffic, a tenth of the price per token. Miner asks (`PRICE_ATOMS_PER_1K`) are far below the floor, so every job pays it. `/v1/models` lists each model's `work_weight` and live `min_price_atoms_per_1k_tokens`.
 

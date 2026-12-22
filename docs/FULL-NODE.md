@@ -89,6 +89,29 @@ Without Docker, stop the node, `git pull`, delete the `CHAIN_DATA` file
 The node then checks the new chain from block 0. Compare `/health` with ours
 as above.
 
+## Peers
+
+Besides its upstream, a node can keep in step with other nodes:
+
+- `SEED_PEERS`: comma-separated node URLs to start from. For the testnet,
+  `https://gateway.haruhi.io/chain`. The node says hello to each at start.
+- Every `PEER_POLL_S` (30 s) the node asks each known peer for its tip and
+  syncs when one is longer or carries more work. Known peers are the seeds,
+  the upstream, and peers whose port this node reached (`/connect`, or the
+  dial-back after a hello). A URL someone only claims is never fetched.
+- A node that seals and sets `PUBLIC_URL` (how peers reach it) announces each
+  new block to its peers (`POST /blocks/announce`), so they fetch it at once
+  instead of at their next poll.
+- Transactions, work, holds, reveals, disputes and hash-lock writes a node
+  accepts are passed on to the peers that seal, once (`GOSSIP=0` turns this
+  off). A job id fits in one block and a nonce is spent once, so a copy that
+  arrives twice is refused, never applied twice.
+- `/sync` takes a known peer without the admin key: every block is checked
+  and fork choice decides. Any other URL still needs `CHAIN_ADMIN_KEY`.
+- A full sync refuses a peer that claims a height no valid chain can have
+  reached yet (blocks are at least `BLOCK_INTERVAL_S` apart), before fetching
+  anything else from it.
+
 ## Run a gateway on your node
 
 A gateway (`python -m gateway.app`) with `CHAIN_URL` set to your follower
@@ -113,4 +136,7 @@ the networks are published, not who runs them, unless you want to be named.
   isn't built yet, so for now
   the value of a follower is an independent, verified copy of the ledger
   that anyone could continue from.
-- Hash-lock writes aren't forwarded; send them to a sealing node.
+- A follower doesn't forward hash-lock writes; send them to a sealing node.
+- Writes are passed on one hop, to the sealing peers a node knows. Until
+  every sealer knows every other (a seed list they all share), one that
+  isn't known can miss them.

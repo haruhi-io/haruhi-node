@@ -14,6 +14,11 @@ import os
 # payment is signed when it is quoted, and a block sealed while it runs can
 # raise the floor: without a margin the chain then refuses the finished work.
 FLOOR_MARGIN_BPS = int(os.getenv("FLOOR_MARGIN_BPS", "300"))
+# The least a job pays its miner on top of the burn, in basis points of the
+# burn (1000 = 10%). The burn is the floor: about what the work mints, so the
+# payer gives back the coins their job creates. The miner earns that mint
+# from the block reward plus this tip. A miner that asks more keeps the rest.
+MINER_TIP_BPS = int(os.getenv("MINER_TIP_BPS", "1000"))
 
 
 class PaymentError(RuntimeError):
@@ -26,21 +31,22 @@ def quoted_floor(floor_per_unit: int, margin_bps: int | None = None) -> int:
     return -(-int(floor_per_unit) * (10_000 + max(0, bps)) // 10_000)
 
 
-def min_charge_for(floor_per_unit: int, work_units: int, burn_ratio: float) -> int:
-    """Smallest price that covers the burn floor at `burn_ratio` and leaves the miner >= 1 atom."""
+def min_charge_for(floor_per_unit: int, work_units: int, tip_bps: int | None = None) -> int:
+    """Smallest price: the burn floor for the work, plus the miner's tip
+    (`tip_bps` of the burn, default MINER_TIP_BPS; at least 1 atom)."""
     floor = floor_per_unit * max(1, work_units)
-    if burn_ratio <= 0:
-        return floor + 1
-    return max(floor + 1, math.ceil(floor / burn_ratio))
+    bps = MINER_TIP_BPS if tip_bps is None else tip_bps
+    return floor + max(1, math.ceil(floor * max(0, bps) / 10_000))
 
 
-def split_charge(charge_atoms: int, work_units: int, floor_per_unit: int, burn_ratio: float,
+def split_charge(charge_atoms: int, work_units: int, floor_per_unit: int,
                  extra_burn: int = 0) -> tuple[int, int]:
-    """(to_miner, burn). Burn is the larger of the ratio and the chain's floor,
-    plus `extra_burn` (a queue-jump priority) burned in full."""
+    """(to_miner, burn). The burn is the chain's floor for the work, plus
+    `extra_burn` (a queue-jump priority) burned in full; the miner gets the
+    rest, so whatever a miner asks above the least price goes to it."""
     floor = floor_per_unit * max(1, work_units)
     extra = max(0, int(extra_burn))
-    burn = max(int((charge_atoms - extra) * burn_ratio), floor) + extra
+    burn = floor + extra
     to_miner = charge_atoms - burn
     if to_miner < 1:
         raise PaymentError(

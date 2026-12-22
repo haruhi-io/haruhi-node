@@ -246,11 +246,13 @@ class BurnFloorTests(unittest.TestCase):
     def test_gateway_min_charge_covers_floor(self) -> None:
         from gateway.payer import min_charge_for, split_charge
 
-        charge = min_charge_for(5_000, 256, 0.5)
-        self.assertEqual(charge, 2 * 5_000 * 256)
-        to_miner, burn = split_charge(charge, 256, 5_000, 0.5)
-        self.assertEqual(burn, 5_000 * 256)
-        self.assertGreaterEqual(to_miner, 1)
+        charge = min_charge_for(5_000, 256, 1000)
+        self.assertEqual(charge, 5_000 * 256 * 11 // 10)  # the floor, plus a 10% tip
+        to_miner, burn = split_charge(charge, 256, 5_000)
+        self.assertEqual((to_miner, burn), (5_000 * 256 // 10, 5_000 * 256))
+        self.assertEqual(min_charge_for(5_000, 256, 0), 5_000 * 256 + 1)  # no tip: still 1 atom
+        # A miner that asks more keeps all of it; the burn stays at the floor.
+        self.assertEqual(split_charge(2 * charge, 256, 5_000), (2 * charge - 5_000 * 256, 5_000 * 256))
 
 
 if __name__ == "__main__":

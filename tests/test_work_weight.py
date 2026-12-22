@@ -102,7 +102,7 @@ class GatewayChargeTests(GatewayEnv):
     def test_heavier_model_pays_weight_times_the_floor(self) -> None:
         light = self.price()
         self.assertEqual(light["work_units_max"], 500)
-        self.assertEqual(light["total_atoms"], 2 * light["burn_floor_per_unit"] * 500)  # floor / burn ratio
+        self.assertEqual(light["total_atoms"], light["burn_floor_per_unit"] * 500 * 11 // 10)  # floor + 10% tip
         gateway_app.market.models["pouw-mock"].work_weight = 3
         heavy = self.price()
         self.assertEqual(heavy["work_units_max"], 1500)

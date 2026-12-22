@@ -189,6 +189,18 @@ SEAL_EMPTY_BLOCKS = os.getenv("SEAL_EMPTY_BLOCKS", "1") not in ("0", "false", "F
 # itself, and its work still lands in the one chain.
 UPSTREAM_URL = os.getenv("UPSTREAM_URL", "").strip().rstrip("/")
 FOLLOW_INTERVAL_S = float(os.getenv("FOLLOW_INTERVAL_S", "5"))
+# Peers (docs/FULL-NODE.md "Peers"): nodes this one keeps in step with,
+# besides its UPSTREAM_URL. A sealer tells them of each block it seals; every
+# node asks them for their tip every PEER_POLL_S and syncs when one is ahead;
+# writes this node accepts (transactions, work, holds) are passed on to the
+# ones that seal. Every block is still checked, and fork choice decides.
+SEED_PEERS = [u.strip().rstrip("/") for u in os.getenv("SEED_PEERS", "").split(",") if u.strip()]
+# How peers reach this node, sent with each block announcement. Empty: no
+# announcements (peers still find new blocks by polling).
+PUBLIC_URL = os.getenv("PUBLIC_URL", "").strip().rstrip("/")
+PEER_POLL_S = float(os.getenv("PEER_POLL_S", "30"))
+GOSSIP = os.getenv("GOSSIP", "1") not in ("0", "false", "False", "")
+RELAYED_HEADER = "x-haruhi-relayed"  # set on writes one node passes to another: not passed on again
 if UPSTREAM_URL:
     AUTO_SEAL = False
 # Every transfer, lock, claim and refund burns at least this much (anti-spam).
@@ -1472,6 +1484,8 @@ def startup() -> None:
         if UPSTREAM_URL:
             print(f"[chain] following {UPSTREAM_URL}: sealing nothing, adopting its blocks")
             threading.Thread(target=_follow_loop, daemon=True, name="follower").start()
+        if os.getenv("_POUW_UPNP_AUTO") == "1" or SEED_PEERS:  # a real node run, not a test import
+            threading.Thread(target=_peer_loop, daemon=True, name="peers").start()
 
 
 @app.get("/health")
@@ -2255,6 +2269,8 @@ def _sealer_loop() -> None:
             continue
         try:
             block = seal_block()
+            if block:
+                _announce_block(block)
             if block and block["pouw"]["work"]:
                 print(f"[chain] sealed block {block['height']}: {len(block['pouw']['work'])} job(s)")
             elif block and len(block["tx"]) > 1:  # a heartbeat with nothing in it stays quiet
@@ -2803,9 +2819,15 @@ def sync_from_peer(body: SyncRequest, x_admin_key: str | None = Header(default=N
     """Adopt a peer's chain if it is longer and every block in it is valid
     (signatures, committees, payments, rewards, disputes). It must also
     match this node's checkpoints, share all but the last MAX_REORG_BLOCKS of
-    this node's own chain, and contain no block dated in the future."""
-    _require_admin(x_admin_key)
-    return _sync_from(body.peer_url)
+    this node's own chain, and contain no block dated in the future.
+
+    No key is needed for a known peer (see /blocks/announce): every block is
+    checked and fork choice decides. Any other URL needs the admin key, so a
+    stranger can't make this node fetch from wherever they like."""
+    url = body.peer_url.strip().rstrip("/")
+    if url not in _known_peer_urls():
+        _require_admin(x_admin_key)
+    return _sync_from(url, upstream=bool(UPSTREAM_URL) and url == UPSTREAM_URL)
 
 
 _SPEND_TYPES = {"transfer": TransferTx, "htlc_lock": HtlcLockTx, "bond": BondTx}
@@ -2889,6 +2911,19 @@ def _requeue_locked(pools: tuple, replaced: list[dict[str, Any]]) -> dict[str, i
     return back
 
 
+def _max_plausible_height(now: float | None = None) -> int:
+    """The highest a valid chain can be by now: blocks are at least
+    BLOCK_INTERVAL_S apart, counted from our block 1 (both chains share it
+    unless they split at genesis). A peer claiming more is lying, and paging
+    back through its made-up blocks would never end."""
+    with _chain_lock:
+        if len(_blocks) < 2:
+            return 10**12  # nothing to count from yet
+        first = int(_blocks[1]["time"])
+    now = time.time() if now is None else now
+    return 1 + max(0, int(now + MAX_FUTURE_S - first)) // max(1, BLOCK_INTERVAL_S)
+
+
 def _fetch_chain(peer_url: str, http: Any = None) -> list[dict[str, Any]]:
     """A peer's whole chain, oldest first, fetched MAX_BLOCKS_PER_REQUEST at a
     time (newest page first, `before` paging back to genesis)."""
@@ -2896,6 +2931,7 @@ def _fetch_chain(peer_url: str, http: Any = None) -> list[dict[str, Any]]:
 
     url = f"{peer_url.rstrip('/')}/blocks"
     newest_first: list[dict[str, Any]] = []
+    limit = _max_plausible_height()
     before: int | None = None
 
     def get(client: Any, params: dict[str, Any]) -> Any:
@@ -2916,6 +2952,8 @@ def _fetch_chain(peer_url: str, http: Any = None) -> list[dict[str, Any]]:
             # Each page must pick up exactly where the last one stopped and go
             # down one height at a time, so the pages join into one chain.
             top = int(page[0].get("height", -1)) if before is None else before - 1
+            if before is None and top > limit:
+                raise HTTPException(400, f"peer claims height {top}; no valid chain is past {limit} yet")
             if [int(b.get("height", -1)) for b in page] != list(range(top, top - len(page), -1)) or lowest < 0:
                 raise HTTPException(400, "peer's block pages don't go back one height at a time")
             newest_first.extend(page)
@@ -3271,6 +3309,187 @@ def connect_peer(body: SyncRequest, x_admin_key: str | None = Header(default=Non
     remote_hello = _hello_peer(peer)
     sync_result = sync_from_peer(SyncRequest(peer_url=peer), x_admin_key)
     return {"hello": remote_hello, "sync": sync_result}
+
+
+# --- Peers: block push, polling and write gossip (docs/FULL-NODE.md "Peers") ---
+
+_peer_sealing: dict[str, bool] = {}  # peer url -> did its last /health say it seals
+_syncing: set[str] = set()  # peer urls with a sync running
+_sync_errors: dict[str, str] = {}  # last error per peer url, so the log shows each once
+_gossip_pool: Any = None
+
+
+def _known_peer_urls() -> list[str]:
+    """Peers this node trusts enough to fetch from: its seeds, its upstream,
+    and peers whose port it reached (/connect, or a hello it dialed back).
+    A URL someone merely claims is never fetched without the admin key."""
+    urls = list(SEED_PEERS)
+    if UPSTREAM_URL:
+        urls.append(UPSTREAM_URL)
+    urls += [p.url.rstrip("/") for p in list(peers.peers.values()) if p.reachable and p.url]
+    out: list[str] = []
+    for u in urls:
+        if u and u != PUBLIC_URL and u not in out:
+            out.append(u)
+    return out
+
+
+def _sealing_peer_urls() -> list[str]:
+    """The peers that seal: where transactions and work must reach."""
+    return [u for u in _known_peer_urls() if _peer_sealing.get(u) and u != UPSTREAM_URL]
+
+
+def _queue_sync(url: str) -> bool:
+    """Sync from a peer in the background, one run per peer at a time."""
+    with _chain_lock:
+        if url in _syncing:
+            return False
+        _syncing.add(url)
+
+    def run() -> None:
+        try:
+            done = _sync_from(url, upstream=bool(UPSTREAM_URL) and url == UPSTREAM_URL)
+            if done.get("synced"):
+                print(f"[chain] synced from {url} to height {done.get('local_height')}")
+            _sync_errors.pop(url, None)
+        except Exception as exc:  # noqa: BLE001 - a bad peer must not stop the node
+            detail = str(getattr(exc, "detail", None) or exc)
+            if _sync_errors.get(url) != detail:
+                print(f"[chain] sync from {url} failed: {detail}")
+                _sync_errors[url] = detail
+        finally:
+            with _chain_lock:
+                _syncing.discard(url)
+
+    threading.Thread(target=run, daemon=True, name="peer-sync").start()
+    return True
+
+
+def poll_peers_once(http: Any = None) -> dict[str, Any]:
+    """Ask each known peer for its tip; sync from those that may be ahead
+    (longer, or carrying more work). Records which peers seal."""
+    import httpx
+
+    queued: list[str] = []
+    for url in _known_peer_urls():
+        try:
+            if http is None:
+                with httpx.Client(timeout=10.0) as client:
+                    r = client.get(f"{url}/health")
+            else:
+                r = http.get(f"{url}/health", timeout=10.0)
+            r.raise_for_status()
+            info = r.json()
+        except Exception:  # noqa: BLE001 - down or not a node: skip this round
+            continue
+        _peer_sealing[url] = bool(info.get("sealing")) and not info.get("follows")
+        if url == UPSTREAM_URL:
+            continue  # the follower loop keeps up with the upstream
+        with _chain_lock:
+            tip = _blocks[-1]
+            local_work = _work_window.total_work
+        ahead = (int(info.get("height", -1)) > tip["height"]
+                 or int(info.get("chain_work", -1)) > local_work)
+        if info.get("bestblockhash") != tip["hash"] and ahead and _queue_sync(url):
+            queued.append(url)
+    return {"queued": queued}
+
+
+def _peer_loop() -> None:
+    for url in SEED_PEERS:  # introduce ourselves; best effort
+        try:
+            _hello_peer(url)
+        except Exception:  # noqa: BLE001
+            pass
+    while True:
+        try:
+            poll_peers_once()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[chain] peer poll failed: {exc}")
+        time.sleep(PEER_POLL_S)
+
+
+def _gossip(path: str, body: bytes, urls: list[str]) -> None:
+    """Pass one accepted write on to peers, marked so they don't pass it on
+    again. Best effort: a peer that is down or refuses it is skipped."""
+    import httpx
+
+    for url in urls:
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                client.post(f"{url}{path}", content=body,
+                            headers={"content-type": "application/json", RELAYED_HEADER: "1"})
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _submit_gossip(path: str, body: bytes, urls: list[str]) -> None:
+    global _gossip_pool
+    if not urls:
+        return
+    if _gossip_pool is None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        _gossip_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="gossip")
+    _gossip_pool.submit(_gossip, path, body, urls)
+
+
+# Writes passed on to sealing peers, and the route each goes to there. The
+# private /work/submit goes to the public /work/relay, which checks the
+# signatures and payment itself. A job id fits in one block and a nonce is
+# spent once, so a copy that arrives twice is refused, never applied twice.
+_GOSSIP_POST = {
+    "/tx/send": "/tx/send", "/bond/send": "/bond/send",
+    "/work/submit": "/work/relay", "/work/relay": "/work/relay",
+    "/work/hold": "/work/hold", "/work/release": "/work/release",
+    "/work/reveal": "/work/reveal", "/work/dispute": "/work/dispute",
+    "/htlc/lock": "/htlc/lock", "/htlc/claim": "/htlc/claim",
+    "/htlc/release": "/htlc/release", "/htlc/refund": "/htlc/refund",
+}
+
+
+@app.middleware("http")
+async def _gossip_writes(request: Request, call_next):
+    target = _GOSSIP_POST.get(request.url.path) if request.method == "POST" else None
+    if target is None or not GOSSIP or UPSTREAM_URL or request.headers.get(RELAYED_HEADER):
+        return await call_next(request)
+    body = await request.body()
+    response = await call_next(request)
+    if 200 <= response.status_code < 300:
+        _submit_gossip(target, body, _sealing_peer_urls())
+    return response
+
+
+def _announce_block(block: dict[str, Any]) -> None:
+    """Tell peers of a block we just sealed, so they fetch it now rather than
+    at their next poll. Needs PUBLIC_URL: the peer fetches from there."""
+    if not PUBLIC_URL or not GOSSIP:
+        return
+    msg = json.dumps({"height": block["height"], "hash": block["hash"], "peer_url": PUBLIC_URL}).encode()
+    _submit_gossip("/blocks/announce", msg, _known_peer_urls())
+
+
+class BlockAnnouncement(BaseModel):
+    height: int
+    hash: str
+    peer_url: str
+
+
+@app.post("/blocks/announce")
+def blocks_announce(body: BlockAnnouncement) -> dict[str, Any]:
+    """A peer sealed a block: fetch it from the peer, in the background, if we
+    don't hold it. Only known peers are fetched from (seeds, the upstream,
+    peers whose port we reached), so an announcement can't make this node
+    fetch from any URL. Every block is checked and fork choice decides, so
+    no key is needed."""
+    url = body.peer_url.strip().rstrip("/")
+    if url not in _known_peer_urls():
+        raise HTTPException(403, "not a known peer: add it to SEED_PEERS or /connect to it first")
+    with _chain_lock:
+        have = 0 <= body.height < len(_blocks) and _blocks[body.height]["hash"] == body.hash
+    if have:
+        return {"queued": False, "reason": "already held"}
+    return {"queued": _queue_sync(url)}
 
 
 def main() -> None:

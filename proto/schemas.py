@@ -158,6 +158,10 @@ class InferenceJob(BaseModel):
     # leaves of `reveal_job_id` at `reveal_positions` (in the result's metrics).
     reveal_job_id: str = ""
     reveal_positions: list[int] = Field(default_factory=list)
+    # The asker reads the answer as it is written: the miner posts it to
+    # /v1/miner/chunk while generating (docs/latency.md). Not part of the
+    # commitment; older miners ignore it and answer whole.
+    stream: bool = False
 
     def commitment(self) -> str:
         """Hash of the job. With a seed block: hash(inner commitment, seed

@@ -8,6 +8,11 @@ Now a miner long-polls the gateway:
 
     POST /v1/miner/poll    {offer, wait_s}      -> 200 {job} or 204 (nothing yet)
     POST /v1/miner/result  {job_id, result}     -> 200, or {job_id, error}
+    POST /v1/miner/chunk   {job_id, offset, text} -> 200 (streamed jobs only)
+
+A streamed job (`job.stream`) gets its answer in pieces while the miner
+writes it; each piece is passed on to the asker at once. The final result
+must start with every piece sent, or the job fails and the miner isn't paid.
 
 Every call is signed with the miner's node key (Ed25519 + ML-DSA-65) (headers X-Node-Id,
 X-Ts, X-Sig over path, timestamp and body hash). The gateway names the miner
@@ -27,6 +32,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from typing import Callable
 
 from miner.worker import MinerBusyError
 from proto.capacity import CapacityOffer
@@ -75,6 +81,8 @@ class _Pending:
     done: threading.Event = field(default_factory=threading.Event)
     result: JobResult | None = None
     error: str | None = None
+    on_text: Callable[[str], None] | None = None  # streamed jobs: called with the text so far
+    partial: str = ""
 
 
 class PullMiners:
@@ -236,14 +244,43 @@ class PullMiners:
             p.error = error or "miner reported an error"
         p.done.set()
 
+    def chunk(self, node_id: str, job_id: str, offset: int, text: str) -> None:
+        """More of a streamed job's answer. `offset` is where `text` starts:
+        a repeat of a piece already taken is ignored, a gap is refused."""
+        miner_id = miner_id_for(node_id)
+        with self._lock:
+            p = self._jobs.get(job_id)
+            if p is None or p.miner_id != miner_id or not p.taken.is_set():
+                raise AuthError("no such job assigned to this miner")
+            if p.on_text is None:
+                raise AuthError("this job isn't streamed")
+            if offset != len(p.partial):
+                if offset + len(text) <= len(p.partial) and p.partial[offset:offset + len(text)] == text:
+                    return  # a resend
+                raise AuthError(f"chunk at {offset}, but {len(p.partial)} characters were received")
+            if len(p.partial) + len(text) > max(16_384, 32 * p.job.max_tokens):
+                raise AuthError("more text than the job allows")
+            p.partial += text
+            sofar, sink = p.partial, p.on_text
+        try:
+            sink(sofar)
+        except Exception:  # noqa: BLE001 - the asker going away doesn't stop the job
+            with self._lock:
+                p.on_text = None
+
     # ------------------------------------------------------ gateway side
 
     def is_live(self, miner_id: str) -> bool:
         return time.time() - self._last_poll.get(miner_id, 0.0) <= self.offer_ttl_s
 
-    def dispatch(self, miner_id: str, job: InferenceJob) -> JobResult:
-        """Queue a job for a pull miner and block until it answers."""
-        p = _Pending(job=job, miner_id=miner_id)
+    def dispatch(self, miner_id: str, job: InferenceJob,
+                 on_text: Callable[[str], None] | None = None) -> JobResult:
+        """Queue a job for a pull miner and block until it answers. With
+        `on_text` the job is streamed: it is called with the answer so far
+        each time the miner sends more."""
+        if on_text is not None:
+            job = job.model_copy(update={"stream": True})
+        p = _Pending(job=job, miner_id=miner_id, on_text=on_text)
         offer = self.market.offers.get(miner_id)
         with self._lock:
             if miner_id not in self._queues or not self.is_live(miner_id) or offer is None:
@@ -270,6 +307,9 @@ class PullMiners:
         if p.error:
             raise MinerBusyError(f"miner {miner_id}: {p.error}")
         assert p.result is not None
+        if p.partial and not p.result.output_text.startswith(p.partial):
+            # The asker read text the signed answer doesn't contain.
+            raise MinerBusyError(f"miner {miner_id}: the answer it signed doesn't start with the text it streamed")
         return p.result
 
     def stats(self) -> dict:

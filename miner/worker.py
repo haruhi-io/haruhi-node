@@ -41,6 +41,37 @@ def strip_thinking(text: str) -> str:
     return _THINK_RE.sub("", text).strip()
 
 
+def stream_prefix(raw: str, stop: list[str], disable_thinking: bool) -> str:
+    """The part of a generation still in progress that the final answer is
+    sure to start with, for streaming (docs/latency.md). It holds back what a
+    stop string still being written could cut off, any think block, and
+    trailing whitespace, which the final answer strips."""
+    hold = max((len(x) for x in stop), default=1) - 1
+    text = raw[: len(raw) - hold] if hold > 0 else raw
+    if disable_thinking:
+        if "<think>" in raw and "</think>" not in text:
+            return ""  # still thinking, or the close tag isn't safely past the cut
+        text = _THINK_RE.sub("", text)
+        tail = text[-len("<think>"):]
+        for i in range(len(tail), 0, -1):  # "<thi" at the end may grow into a think block
+            if "<think>".startswith(tail[-i:]):
+                text = text[:-i]
+                break
+    return text.strip()
+
+
+class _Partial:
+    """Passes on a growing prefix of the answer, only when it grew."""
+
+    def __init__(self, sink) -> None:
+        self.sink, self.sent = sink, ""
+
+    def __call__(self, text: str) -> None:
+        if len(text) > len(self.sent) and text.startswith(self.sent):
+            self.sent = text
+            self.sink(text)
+
+
 # gpt-oss speaks the "harmony" format: an analysis channel (its reasoning),
 # then the answer on the final channel. Only the final channel is the answer.
 _HARMONY_FINAL = "<|channel|>final<|message|>"
@@ -271,7 +302,7 @@ class MinerWorker:
 
         return served_model_ids(self.model_id, self.model_path, self.backend)
 
-    def _run_llama_serialized(self, job: InferenceJob) -> tuple[str, int, Any]:
+    def _run_llama_serialized(self, job: InferenceJob, on_partial=None) -> tuple[str, int, Any]:
         with self._count_lock:
             # `parallel` running + max_queue waiting
             if self.in_flight >= self.parallel + self.max_queue:
@@ -279,7 +310,7 @@ class MinerWorker:
             self.in_flight += 1
         try:
             if self._engine is not None:
-                return self._run_llama_traced(job)
+                return self._run_llama_traced(job, on_partial)
             with self._llm_lock:
                 return (*self._run_llama(job), None)  # the one-at-a-time path keeps no trace
         finally:
@@ -306,16 +337,28 @@ class MinerWorker:
         """Same prompts as `_run_llama`, generated through the batch engine."""
         return self._run_llama_traced(job)[:2]
 
-    def _run_llama_traced(self, job: InferenceJob) -> tuple[str, int, Any]:
+    def _run_llama_traced(self, job: InferenceJob, on_partial=None) -> tuple[str, int, Any]:
         """(answer, tokens, trace). With a sample seed the job is sampled by
-        the public rule and its logits are recorded (proto/trace.py)."""
+        the public rule and its logits are recorded (proto/trace.py).
+        `on_partial(text_so_far)` streams the answer as it grows; gpt-oss
+        (harmony) answers aren't streamed yet: the answer is cut to the job's
+        tokens only at the end."""
         tokens, stop = self._prompt_tokens(job)
         budget = job.max_tokens + (self.reasoning_budget if self.harmony else 0)
+        on_text = None
+        if on_partial is not None and not self.harmony:
+            emit = _Partial(on_partial)
+            think = self.disable_thinking
+            on_text = lambda raw: emit(stream_prefix(raw, stop, think))  # noqa: E731
         trace = None
         if job.sample_seed >= 0:
             req = self._engine.generate(tokens, budget, temperature=job.temperature, stop=stop,
-                                        job_seed=job.sample_seed)
+                                        job_seed=job.sample_seed, on_text=on_text)
             raw, n_out, trace = req.text, len(req.out), req.trace
+        elif on_text is not None:
+            req = self._engine.generate(tokens, budget, temperature=job.temperature, stop=stop,
+                                        on_text=on_text)
+            raw, n_out = req.text, len(req.out)
         else:
             raw, n_out = self._engine.submit(tokens, budget, temperature=job.temperature, stop=stop)
         text, n = self._final_answer(raw, n_out, job.max_tokens)
@@ -358,7 +401,9 @@ class MinerWorker:
             return harmony_final(text)
         return strip_thinking(text) if self.disable_thinking else text.strip()
 
-    def run_job(self, job: InferenceJob) -> JobResult:
+    def run_job(self, job: InferenceJob, on_partial=None) -> JobResult:
+        """`on_partial(text_so_far)`, if given, is called as the answer grows,
+        each time with a longer start of the final `output_text`."""
         if job.reveal_job_id:
             # A spot check asking for one position of an earlier job's trace.
             return JobResult.from_output(
@@ -391,21 +436,27 @@ class MinerWorker:
             if problem:
                 raise ValueError(f"refusing the job: {problem}")
         try:
-            return self._run_job(job)
+            return self._run_job(job, on_partial)
         finally:
             with self._trace_lock:
                 self._running.discard(job.job_id)
 
-    def _run_job(self, job: InferenceJob) -> JobResult:
+    def _run_job(self, job: InferenceJob, on_partial=None) -> JobResult:
         started = time.perf_counter()
         run, prompt_key = self._open(job)
         if self._llm is not None:
-            output, tokens, trace = self._run_llama_serialized(run)
+            output, tokens, trace = self._run_llama_serialized(run, on_partial)
             backend = "llama"
         else:
             if self.require_gguf:
                 raise RuntimeError("REQUIRE_GGUF=1 but no model loaded")
             output, tokens = self._run_mock(run)
+            if on_partial is not None:
+                # Word by word, so streaming can be tested without a model.
+                words = output.split(" ")
+                emit = _Partial(on_partial)
+                for i in range(1, len(words)):
+                    emit(" ".join(words[:i]))
             backend = "mock"
             trace = None
             if run.sample_seed >= 0:

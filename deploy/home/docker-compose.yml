@@ -86,12 +86,18 @@ services:
     command: ["python", "-m", "validator.service"]
     environment: { PORT: "8101", VALIDATOR_WALLET: /data/validator.json, HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}" }
     volumes: [validator1-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
+  # validator2 and validator3 run on the box only with COMPOSE_PROFILES=validators23
+  # in .env. Since 2026-12-22 they judge from the second node instead
+  # (deploy/node), so they must stay off here: a key that judges from two
+  # places can sign two different votes for one job, which loses its deposit.
   validator2:
     <<: *validator
+    profiles: [validators23]
     environment: { PORT: "8102", VALIDATOR_WALLET: /data/validator.json, HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}" }
     volumes: [validator2-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
   validator3:
     <<: *validator
+    profiles: [validators23]
     environment: { PORT: "8103", VALIDATOR_WALLET: /data/validator.json, HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}" }
     volumes: [validator3-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
 
@@ -103,7 +109,8 @@ services:
       PORT: "8080"
       POUW_MAGIC: ${POUW_MAGIC}
       CHAIN_URL: http://chain:8332
-      VALIDATOR_URLS: http://validator1:8101,http://validator2:8102,http://validator3:8103
+      # Validators asked over HTTP; others (miners, the second node's) pull.
+      VALIDATOR_URLS: ${VALIDATOR_URLS:-http://validator1:8101,http://validator2:8102,http://validator3:8103}
       LOCAL_MINER: "0"            # the miner below joins like any outside miner
       DEFAULT_MODEL: ${DEFAULT_MODEL:-tinyllama-1.1b-q4}
       LEDGER_PATH: /data/rewards.db
@@ -128,7 +135,7 @@ services:
       MINER_POLL_RATE_PER_MIN: ${MINER_POLL_RATE_PER_MIN:-240}
       VALIDATOR_POLL_RATE_PER_MIN: ${VALIDATOR_POLL_RATE_PER_MIN:-120}
     volumes: [gateway-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
-    depends_on: [chain, validator1, validator2, validator3]
+    depends_on: [chain, validator1]
 
   # Your own miner, on the same box. It pulls from the gateway inside the
   # compose network, so it never touches the internet path (no IP exposure).

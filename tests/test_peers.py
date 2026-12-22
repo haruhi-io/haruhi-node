@@ -239,3 +239,48 @@ class PlausibleHeightTests(_Env):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CatchUpBeforeSealingTests(_Env):
+    """A sealer that starts behind waits for its first round of peer polls, and
+    the syncs it queued, before it seals: else it could fill a height its peers
+    already filled (a double seal, if the address has just moved here)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        chain_node.AUTO_SEAL = True
+        chain_node._peers_checked.clear()
+
+    def tearDown(self) -> None:
+        chain_node.AUTO_SEAL = False
+        chain_node._peers_checked.clear()
+        super().tearDown()
+
+    def test_no_seal_before_the_first_round_with_seeds(self) -> None:
+        self.assertFalse(chain_node._may_seal())
+        chain_node._finish_first_round(0)
+        self.assertTrue(chain_node._may_seal())
+
+    def test_a_node_without_seeds_seals_at_once(self) -> None:
+        chain_node.SEED_PEERS = []
+        self.assertTrue(chain_node._may_seal())
+
+    def test_the_round_waits_for_the_syncs_it_queued(self) -> None:
+        import threading
+
+        chain_node._syncing.add(SEED)
+        t = threading.Thread(target=chain_node._finish_first_round, args=(5,))
+        t.start()
+        t.join(0.5)
+        self.assertTrue(t.is_alive())  # still syncing: no seal yet
+        self.assertFalse(chain_node._may_seal())
+        with chain_node._chain_lock:
+            chain_node._syncing.discard(SEED)
+        t.join(2)
+        self.assertFalse(t.is_alive())
+        self.assertTrue(chain_node._may_seal())
+
+    def test_a_sync_that_hangs_does_not_stop_sealing_for_good(self) -> None:
+        chain_node._syncing.add(SEED)
+        chain_node._finish_first_round(0.3)
+        self.assertTrue(chain_node._may_seal())

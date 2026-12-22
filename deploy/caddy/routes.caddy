@@ -9,7 +9,8 @@ request_body {
 # bond transactions, disputes carrying signed votes, miners' signed reveals,
 # and for other gateways: /work/relay, which takes only signed,
 # paid work, /work/hold, which needs the payer's signed job-bound payment, and
-# /work/release, which needs the placing gateway's signature). /work/submit,
+# /work/release, which needs the placing gateway's signature), and a peer's
+# /blocks/announce, which only fetches from peers the node already knows. /work/submit,
 # /sync, /connect, /rpc and /htlc/* writes are for the operator only and must
 # never be public.
 @chain_read {
@@ -18,7 +19,7 @@ request_body {
 }
 @chain_send {
 	method POST
-	path /chain/tx/send /chain/bond/send /chain/work/dispute /chain/work/reveal /chain/work/relay /chain/work/hold /chain/work/release
+	path /chain/tx/send /chain/bond/send /chain/work/dispute /chain/work/reveal /chain/work/relay /chain/work/hold /chain/work/release /chain/blocks/announce
 }
 handle @chain_read {
 	uri strip_prefix /chain

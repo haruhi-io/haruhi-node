@@ -1,0 +1,105 @@
+# Your own Haruhi node (docs/FULL-NODE.md "Run a sealing node"): a chain node
+# that seals, a gateway, and validators that judge by pulling. No inference:
+# nothing here loads a model, so a small machine can run it.
+#
+#   python3 ../../scripts/consensus_env.py https://gateway.haruhi.io/chain > consensus.env
+#   cp .env.example .env     # then fill it in
+#   docker compose up -d
+#
+# Only Caddy is published, with the same public routes as gateway.haruhi.io
+# (deploy/caddy/routes.caddy): the chain's operator-only writes (/work/submit,
+# /htlc/*, /rpc) never leave the compose network. Plain HTTP on BIND_IP:
+# publish it on a private network (LAN, tailnet), or put HTTPS in front.
+name: haruhi-node
+
+x-node: &node
+  image: ${NODE_IMAGE:-ghcr.io/haruhi-io/haruhi-node:latest}
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: "20m", max-file: "5" }
+
+services:
+  chain:
+    <<: *node
+    command: ["python", "-m", "chain.node"]
+    # The network's consensus settings: the node refuses blocks its peers
+    # accept if one differs. Refresh after a network upgrade.
+    env_file: [consensus.env]
+    environment:
+      PORT: "8332"
+      CHAIN_DATA: /data/chain.jsonl.gz
+      PEER_ID: ${PEER_ID:-haruhi-node}
+      UPNP: "0"
+      # Where it starts (other nodes' /chain URLs), and how they reach it
+      # (this stack's own /chain URL, as seen from them).
+      SEED_PEERS: ${SEED_PEERS:?set SEED_PEERS in .env}
+      PUBLIC_URL: ${PUBLIC_URL:-}
+      # Sealing (docs/pouw.md "Who seals"): the node prints its sealer key at
+      # start; each pool address it seals for authorises that key with
+      # `python -m wallet authorize-sealer --sealer-key <key>`. Leave
+      # SEALER_AUTH empty to run as a plain node that only checks blocks.
+      # Never put an address here that another node also seals for: two
+      # blocks one address signed at one height get it banned from sealing.
+      SEALER_WALLET: /data/sealer.json
+      SEALER_AUTH: ${SEALER_AUTH:-}
+      HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}"
+      CHAIN_ADMIN_KEY: ${CHAIN_ADMIN_KEY:-}
+      RPC_PASSWORD: ${RPC_PASSWORD:?set RPC_PASSWORD in .env}
+    volumes: [chain-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
+
+  # Every key in VALIDATOR_WALLET judges from this one process, through this
+  # stack's gateway and every one in OTHER_GATEWAYS (validator/pull.py). A key
+  # must judge from one place only: stop any other copy of it first.
+  validator:
+    <<: *node
+    command: ["python", "-m", "validator.pull"]
+    environment:
+      VALIDATOR_WALLET: ${VALIDATOR_WALLET:-/data/validator.json}
+      GATEWAY_URL: http://gateway:8080${OTHER_GATEWAYS:+,}${OTHER_GATEWAYS:-}
+      HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}"
+    volumes: [validator-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
+    depends_on: [gateway]
+    profiles: [validator]
+
+  gateway:
+    <<: *node
+    command: ["python", "-m", "gateway.app"]
+    env_file: [consensus.env]
+    environment:
+      PORT: "8080"
+      CHAIN_URL: http://chain:8332
+      VALIDATOR_URLS: ""          # validators pull (above); none are pushed to
+      LOCAL_MINER: "0"            # miners connect to it; it runs no model
+      DEFAULT_MODEL: ${DEFAULT_MODEL:-tinyllama-1.1b-q4}
+      LEDGER_PATH: /data/rewards.db
+      BLOCKLIST_PATH: /data/blocklist.db
+      SANCTIONS_PATH: /data/sdn_addresses.json
+      TERMS_VERSION: ${TERMS_VERSION:-}
+      TERMS_LOG_PATH: /data/terms.db
+      GATEWAY_ADMIN_KEY: ${GATEWAY_ADMIN_KEY:?set GATEWAY_ADMIN_KEY in .env}
+      HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}"
+    volumes: [gateway-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
+    depends_on: [chain]
+
+  caddy:
+    image: caddy:2.8.4
+    restart: unless-stopped
+    # Two addresses, for a machine whose peers and miners arrive on different
+    # networks (a tailnet and a LAN). BIND_IP2 defaults to a spare loopback.
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${HTTP_PORT:-8090}:80"
+      - "${BIND_IP2:-127.0.0.2}:${HTTP_PORT:-8090}:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ../caddy/routes.caddy:/etc/caddy/routes.caddy:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on: [gateway, chain]
+
+volumes:
+  chain-data:
+  validator-data:
+  gateway-data:
+  caddy-data:
+  caddy-config:

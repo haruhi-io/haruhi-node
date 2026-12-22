@@ -1,0 +1,6 @@
+# Plain HTTP on the address compose publishes; the shared public routes.
+# For HTTPS, replace :80 with your domain and publish 80 and 443 instead.
+:80 {
+	encode gzip
+	import /etc/caddy/routes.caddy
+}

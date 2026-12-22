@@ -18,7 +18,7 @@ from proto.schemas import Attestation, InferenceJob, JobResult, ValidatorVote, j
 
 VOTE_WAIT_S = float(os.getenv("VOTE_TIMEOUT_S", "30"))
 SPOT_WAIT_S = float(os.getenv("SPOT_TIMEOUT_S", "300"))
-from gateway.validators import PushValidators, ValidatorPool, collect_signed_votes
+from gateway.validators import VOTE_GRACE_S, PushValidators, ValidatorPool, collect_signed_votes
 from validator.judge import JudgeValidator, quorum_from_votes
 from haruhi_wallet.address import is_valid_address
 from haruhi_wallet.tx import TransferTx
@@ -91,6 +91,7 @@ class Orchestrator:
         miner_url_override: str | None = None,
         payment: TransferTx | None = None,
         payout_hint: str = "",
+        on_text=None,
     ) -> tuple[JobResult, Attestation]:
         """Run, judge and settle one job. `payment` is a transfer the user
         signed themselves (self-pay); the gateway never pays. Without one the
@@ -98,7 +99,10 @@ class Orchestrator:
         `payout_hint` is the chosen miner's address when it is known: the
         committee is then drawn before the miner works, so a job whose judges
         can't be reached fails before anyone has done anything (and a sealed
-        job's miner gets the keys to seal the prompt to them)."""
+        job's miner gets the keys to seal the prompt to them).
+        `on_text(text_so_far)` streams the answer while the miner writes it
+        (pull and in-process miners; a push miner answers whole). Judging
+        and settling still wait for the whole answer."""
         if not job_accepted(job.job_kind, job.params):
             raise ValueError(f"this network only runs text jobs, not {job.job_kind!r}")
         if payment is not None and not self.chain.enabled:
@@ -120,7 +124,7 @@ class Orchestrator:
             if drawn is None:
                 raise CommitteeUnavailable("sealed prompts need signed work and a committee on the chain")
             self._seal_committee(job, drawn)
-        result = self._run_miner(job, miner_url_override=miner_url_override)
+        result = self._run_miner(job, miner_url_override=miner_url_override, on_text=on_text)
         if job.model_id and result.model_id != job.model_id:
             # Checked before votes and payout: a substituted model earns nothing.
             raise ModelMismatchError(
@@ -232,7 +236,8 @@ class Orchestrator:
         k, quorum = int(committee["k"]), int(committee["quorum"])
         if int(committee["seed_height"]) != job.seed_height:
             raise CommitteeUnavailable("the committee was not drawn from the job's seed block")
-        votes = collect_signed_votes(committee["candidates"], self.vote_sources(), job, result)
+        votes = collect_signed_votes(committee["candidates"], self.vote_sources(), job, result,
+                                     quorum=quorum, grace_s=VOTE_GRACE_S)
         if len(votes) < quorum:
             raise CommitteeUnavailable(
                 f"only {len(votes)} of the {k} validators drawn for this job answered; {quorum} are needed")
@@ -415,12 +420,15 @@ class Orchestrator:
         self,
         job: InferenceJob,
         miner_url_override: str | None = None,
+        on_text=None,
     ) -> JobResult:
         url = miner_url_override or self.miner_url
         if url and url.startswith("pull:"):
             if self.pull is None:
                 raise MinerBusyError("pull miners are not enabled on this gateway")
-            return self.pull.dispatch(url[len("pull:"):], job)
+            if on_text is None:
+                return self.pull.dispatch(url[len("pull:"):], job)
+            return self.pull.dispatch(url[len("pull:"):], job, on_text=on_text)
         if url:
             with httpx.Client(timeout=120.0) as client:
                 resp = client.post(
@@ -430,7 +438,9 @@ class Orchestrator:
                 resp.raise_for_status()
                 return JobResult.model_validate(resp.json())
         assert self.miner is not None
-        return self.miner.run_job(job)
+        if on_text is None:
+            return self.miner.run_job(job)
+        return self.miner.run_job(job, on_partial=on_text)
 
     def _collect_votes(self, job: InferenceJob, result: JobResult) -> list[ValidatorVote]:
         votes: list[ValidatorVote] = []

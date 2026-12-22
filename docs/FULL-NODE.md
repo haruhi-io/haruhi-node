@@ -111,6 +111,43 @@ Besides its upstream, a node can keep in step with other nodes:
 - A full sync refuses a peer that claims a height no valid chain can have
   reached yet (blocks are at least `BLOCK_INTERVAL_S` apart), before fetching
   anything else from it.
+- A sealing node with `SEED_PEERS` seals nothing until its first round of
+  polls is over and the syncs it started have finished (at most 5 minutes).
+  A node that starts behind so catches up first instead of filling heights
+  its peers already filled. A round where every peer is down still counts,
+  so a lone node seals on.
+
+## Run a sealing node
+
+[`deploy/node`](../deploy/node/docker-compose.yml) is a whole node in one
+stack: a chain node that seals, a gateway, and validators, behind Caddy with
+the same public routes as `gateway.haruhi.io`. Nothing in it loads a model,
+so it runs on a small machine (two cores and a few GB of RAM).
+
+```bash
+cd deploy/node
+python3 ../../scripts/consensus_env.py https://gateway.haruhi.io/chain > consensus.env
+cp .env.example .env        # SEED_PEERS, PUBLIC_URL, BIND_IP, keys
+docker compose up -d        # add --profile validator to judge as well
+```
+
+- **Sealing.** The chain node prints its sealer key at start. Each address in
+  the sealer set that this node seals for (a validator or a miner's payout
+  address, [pouw.md](pouw.md) "Who seals") signs that key once with
+  `python -m wallet authorize-sealer --sealer-key <key>`; put the output in
+  `SEALER_AUTH`. Never let two nodes seal for one address: two blocks it
+  signed at one height get it banned from sealing for a week.
+- **Validators** (`--profile validator`) run `python -m validator.pull`: every
+  key in `VALIDATOR_WALLET` (wallet files in the validator volume,
+  comma-separated) long-polls this gateway and every one in `OTHER_GATEWAYS`,
+  so it votes through whichever is up and needs no open port. It never
+  creates a key. A key must judge from one place only: stop any other copy
+  first, since two copies can sign two different votes for one job.
+- **Reachability.** Caddy publishes plain HTTP on `BIND_IP:HTTP_PORT` (and
+  `BIND_IP2` for a second network). Keep that on a private network, or put
+  HTTPS in front; other nodes reach the chain at `http://<ip>:<port>/chain`,
+  which is what `PUBLIC_URL` should say. Miners add the gateway to their
+  comma-separated `GATEWAY_URL`.
 
 ## Run a gateway on your node
 

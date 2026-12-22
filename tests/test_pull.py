@@ -22,7 +22,7 @@ from miner.pull_client import PullClient
 from miner.worker import MinerBusyError, MinerWorker
 from proto.capacity import CapacityOffer, ModelOffer
 from proto.pull_auth import miner_id_for, sign_headers
-from proto.schemas import InferenceJob
+from proto.schemas import InferenceJob, JobResult
 from shard.transport import NodeIdentity
 from validator.judge import JudgeValidator
 from haruhi_wallet.store import WalletStore
@@ -283,6 +283,100 @@ class PullGatewayTests(unittest.TestCase):
             self.assertEqual(self.client.post("/v1/capacity/register", json=o).status_code, 401)
             r = self.client.post("/v1/capacity/register", json=o, headers={"X-Admin-Key": "secret"})
             self.assertEqual(r.status_code, 200)
+
+    # ------------------------------------------------------------ streaming
+
+    def signed_post(self, ident, path: str, payload: dict):
+        body = json.dumps(payload).encode()
+        return self.client.post(path, content=body, headers=sign_headers(ident, path, body))
+
+    def test_streamed_job_arrives_in_pieces(self) -> None:
+        class SlowWords(MinerWorker):
+            """Writes the mock answer a word at a time, slowly enough to be sent in pieces."""
+
+            def run_job(self, job, on_partial=None):
+                slow = None if on_partial is None else (lambda t: (time.sleep(0.02), on_partial(t)))
+                return super().run_job(job, on_partial=slow)
+
+        w = SlowWords(miner_id="w", model_id="pouw-mock", model_path="", require_gguf=False)
+        pc = self.start_miner(worker=w)
+        seen: list[str] = []
+        job = InferenceJob(model_id="pouw-mock", prompt="user: Explain PoUW mining briefly.", max_tokens=256)
+        with mock.patch("miner.pull_client.CHUNK_INTERVAL_S", 0.01):
+            result, att = gateway_app.orchestrator.execute(job, miner_url_override=f"pull:{pc.miner_id}",
+                                                           on_text=seen.append)
+        self.assertTrue(att.quorum_passed)
+        self.assertGreater(len(seen), 2)
+        for a, b in zip(seen, seen[1:]):
+            self.assertTrue(b.startswith(a) and len(b) > len(a))
+        self.assertTrue(result.output_text.startswith(seen[-1]))
+        self.assertFalse(job.stream)  # the miner got a streamed copy; the caller's job is unchanged
+
+    def test_unstreamed_job_sends_no_chunks(self) -> None:
+        pc = self.start_miner()
+        with mock.patch.object(gateway_app.pull, "chunk", side_effect=AssertionError("chunk sent")):
+            r = self.chat()
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(pc.jobs_failed, 0)
+
+    def _taken(self, on_text=None):
+        """A job handed to `owner` and still open; dispatch's outcome lands in `out`."""
+        pull = gateway_app.pull
+        owner = NodeIdentity.generate()
+        pull.heartbeat(owner.node_id, CapacityOffer.model_validate(self.offer()))
+        job = InferenceJob(model_id="pouw-mock", prompt="hi")
+        mid = miner_id_for(owner.node_id)
+        out: dict = {}
+
+        def go():
+            try:
+                out["result"] = pull.dispatch(mid, job, on_text=on_text)
+            except MinerBusyError as exc:
+                out["error"] = str(exc)
+
+        t = threading.Thread(target=go, daemon=True)
+        t.start()
+        deadline = time.time() + 2
+        while pull._take(mid) is None and time.time() < deadline:
+            time.sleep(0.02)
+        return owner, job, mid, t, out
+
+    def test_chunks_in_order_only(self) -> None:
+        seen: list[str] = []
+        owner, job, mid, t, out = self._taken(on_text=seen.append)
+        ok = self.signed_post(owner, "/v1/miner/chunk", {"job_id": job.job_id, "offset": 0, "text": "Hel"})
+        self.assertEqual(ok.status_code, 200, ok.text)
+        again = self.signed_post(owner, "/v1/miner/chunk", {"job_id": job.job_id, "offset": 0, "text": "Hel"})
+        self.assertEqual(again.status_code, 200)  # a resend changes nothing
+        gap = self.signed_post(owner, "/v1/miner/chunk", {"job_id": job.job_id, "offset": 9, "text": "x"})
+        self.assertEqual(gap.status_code, 409)
+        thief = NodeIdentity.generate()
+        r = self.signed_post(thief, "/v1/miner/chunk", {"job_id": job.job_id, "offset": 3, "text": "lo"})
+        self.assertEqual(r.status_code, 409)
+        self.signed_post(owner, "/v1/miner/chunk", {"job_id": job.job_id, "offset": 3, "text": "lo"})
+        self.assertEqual(seen, ["Hel", "Hello"])
+        result = JobResult.from_output(job_id=job.job_id, miner_id=mid, model_id="pouw-mock",
+                                       output_text="Hello there", tokens_generated=2, latency_ms=1.0)
+        self.signed_post(owner, "/v1/miner/result", {"job_id": job.job_id, "result": result.model_dump()})
+        t.join(5)
+        self.assertEqual(out["result"].output_text, "Hello there")
+
+    def test_answer_must_start_with_what_was_streamed(self) -> None:
+        owner, job, mid, t, out = self._taken(on_text=lambda _t: None)
+        self.signed_post(owner, "/v1/miner/chunk", {"job_id": job.job_id, "offset": 0, "text": "Yes, it is"})
+        result = JobResult.from_output(job_id=job.job_id, miner_id=mid, model_id="pouw-mock",
+                                       output_text="No, it isn't", tokens_generated=3, latency_ms=1.0)
+        self.signed_post(owner, "/v1/miner/result", {"job_id": job.job_id, "result": result.model_dump()})
+        t.join(5)
+        self.assertIn("streamed", out.get("error", ""))
+
+    def test_unstreamed_job_refuses_chunks(self) -> None:
+        owner, job, mid, t, out = self._taken()
+        r = self.signed_post(owner, "/v1/miner/chunk", {"job_id": job.job_id, "offset": 0, "text": "x"})
+        self.assertEqual(r.status_code, 409)
+        self.assertIn("streamed", r.text)
+        self.signed_post(owner, "/v1/miner/result", {"job_id": job.job_id, "error": "x"})
+        t.join(5)
 
 
 class LaunchTests(unittest.TestCase):

@@ -34,6 +34,7 @@ import queue
 import random
 import threading
 from dataclasses import dataclass, field
+from typing import Callable
 
 import llama_cpp as L
 import numpy as np
@@ -68,6 +69,7 @@ class _Req:
     capture_at: set = field(default_factory=set)  # probe: also keep the logits at these positions
     captured: dict = field(default_factory=dict)
     logits: object = None
+    on_text: Callable[[str], None] | None = None  # called with the text so far after each token
 
 
 class BatchEngine:
@@ -134,9 +136,11 @@ class BatchEngine:
         seed: int | None = None,
         job_seed: int | None = None,
         timeout: float | None = None,
+        on_text: Callable[[str], None] | None = None,
     ) -> _Req:
         """Like submit(), returning the finished request: `.text`, `.out`
-        (token ids) and, with `job_seed`, `.trace`."""
+        (token ids) and, with `job_seed`, `.trace`. `on_text(text_so_far)` is
+        called from the engine thread after each token: keep it quick."""
         req = _Req(
             tokens=list(tokens),
             max_tokens=max(1, int(max_tokens)),
@@ -145,6 +149,7 @@ class BatchEngine:
             seed=random.getrandbits(32) if seed is None else seed,
             job_seed=job_seed,
             trace=Trace() if job_seed is not None else None,
+            on_text=on_text,
         )
         return self._run(req, timeout)
 
@@ -321,6 +326,11 @@ class BatchEngine:
                     self._finish(r)
                 elif len(r.out) >= r.max_tokens or len(r.tokens) + len(r.out) >= self.n_ctx_per_seq:
                     self._finish(r)
+                elif r.on_text is not None:
+                    try:
+                        r.on_text(r.text)
+                    except Exception:  # noqa: BLE001 - a listener never stops generation
+                        r.on_text = None
         # drain anything left in the inbox
         while True:
             try:

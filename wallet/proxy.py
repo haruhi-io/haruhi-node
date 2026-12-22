@@ -22,8 +22,14 @@ Safety:
   with `--accept-terms VERSION` or earlier with `wallet pay` (kept in
   `<wallet>.terms.json`). The proxy never accepts on your behalf.
 
-Not supported: streaming token by token (with `stream: true` the whole answer
-arrives as one chunk), tools/function calls, images, `n` > 1.
+Streaming: with `stream: true` the answer arrives as OpenAI
+`chat.completion.chunk` events while the miner writes it. The text comes
+before the validators have judged it and before the proof is checked: the
+last chunk carries `pouw` with `verified`, and only an answer that ends with
+it was accepted and paid. A miner or gateway that doesn't stream yet sends
+the whole answer in one piece at the end.
+
+Not supported: tools/function calls, images, `n` > 1.
 """
 
 from __future__ import annotations
@@ -31,6 +37,7 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import queue
 import secrets
 import sys
 import threading
@@ -51,6 +58,10 @@ from wallet.terms import terms_from_error
 ATOMS_PER_COIN = 100_000_000
 DEFAULT_PORT = 8402
 DEFAULT_MAX_TOKENS = 256
+# A streamed request answers with an error status if it fails this fast
+# (refused price, spent budget, bad request); after that, as an error chunk.
+STREAM_FIRST_WAIT_S = 10.0
+STREAM_KEEPALIVE_S = 15.0
 ROLES = {"system", "user", "assistant"}
 MAX_BODY = 1 << 20  # 1 MiB of JSON is plenty for a chat request
 
@@ -164,7 +175,8 @@ class Proxy:
 
     # -- chat ---------------------------------------------------------------
 
-    def chat(self, body: dict[str, Any]) -> dict[str, Any]:
+    def chat(self, body: dict[str, Any], on_text: Callable[[str], None] | None = None) -> dict[str, Any]:
+        """One paid job. `on_text(piece)` streams the answer as it is written."""
         if body.get("tools") or body.get("functions"):
             raise BadRequest("tools and function calls are not supported by this network")
         if int(body.get("n") or 1) != 1:
@@ -193,7 +205,7 @@ class Proxy:
                     messages=messages, max_atoms=limit, model=model, max_tokens=max_tokens,
                     temperature=temperature, client=self.client, chain_url=self.cfg.chain_url,
                     seal=self.cfg.seal, pick_miner=True if self.cfg.pick_miner else None,
-                    accept_terms=self.cfg.accept_terms,
+                    accept_terms=self.cfg.accept_terms, on_text=on_text,
                 )
             except SelfPayRefused as exc:
                 raise BadRequest(str(exc), status=402, kind="payment_refused", code="payment_refused") from exc
@@ -228,18 +240,26 @@ class Proxy:
             (self.cfg.save_dir / name).write_text(json.dumps(pouw["record"], indent=2), encoding="utf-8")
 
 
-def stream_chunks(out: dict[str, Any], include_usage: bool) -> list[dict[str, Any]]:
-    """The answer as OpenAI `chat.completion.chunk` events (the whole text in one chunk)."""
-    base = {"id": out.get("id") or f"chatcmpl-{uuid.uuid4().hex}", "object": "chat.completion.chunk",
-            "created": out.get("created") or int(time.time()), "model": out.get("model", "")}
+def _chunk(base: dict[str, Any], delta: dict[str, Any], finish: str | None = None) -> dict[str, Any]:
+    return {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+
+
+def stream_chunks(out: dict[str, Any], include_usage: bool, streamed: str = "",
+                  base: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """The OpenAI `chat.completion.chunk` events that end a streamed answer:
+    any text not yet sent (all of it when `streamed` is empty), the finish
+    reason with `pouw`, and the usage if asked for."""
+    base = {**(base or {}), "id": out.get("id") or (base or {}).get("id") or f"chatcmpl-{uuid.uuid4().hex}",
+            "object": "chat.completion.chunk", "created": out.get("created") or int(time.time()),
+            "model": out.get("model", "")}
     choice = (out.get("choices") or [{}])[0]
-    msg = choice.get("message") or {}
-    chunks = [
-        {**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": msg.get("content", "")},
-                              "finish_reason": None}]},
-        {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": choice.get("finish_reason") or "stop"}],
-         "pouw": out.get("pouw")},
-    ]
+    text = (choice.get("message") or {}).get("content") or ""
+    chunks = []
+    if not streamed:
+        chunks.append(_chunk(base, {"role": "assistant", "content": text}))
+    elif text.startswith(streamed) and len(text) > len(streamed):
+        chunks.append(_chunk(base, {"content": text[len(streamed):]}))
+    chunks.append({**_chunk(base, {}, choice.get("finish_reason") or "stop"), "pouw": out.get("pouw")})
     if include_usage:
         chunks.append({**base, "choices": [], "usage": out.get("usage")})
     return chunks
@@ -316,6 +336,9 @@ def make_handler(proxy: Proxy) -> type[BaseHTTPRequestHandler]:
                     raise BadRequest("the body is not JSON") from None
                 if not isinstance(body, dict):
                     raise BadRequest("the body must be a JSON object")
+                if body.get("stream"):
+                    self._stream(body)
+                    return
                 out = proxy.chat(body)
             except BadRequest as exc:
                 self._error(exc)
@@ -324,19 +347,71 @@ def make_handler(proxy: Proxy) -> type[BaseHTTPRequestHandler]:
                 self._error(BadRequest(f"proxy error: {exc}", status=500, kind="api_error"))
                 return
             verified = "yes" if ((out.get("pouw") or {}).get("verified") or {}).get("ok") else "no"
-            if not body.get("stream"):
-                self._send(200, out, {"X-Haruhi-Verified": verified})
+            self._send(200, out, {"X-Haruhi-Verified": verified})
+
+        def _stream(self, body: dict[str, Any]) -> None:
+            """Answer with server-sent events as the text arrives. The job runs
+            in its own thread; one that fails early gets a plain error status."""
+            events: queue.Queue[tuple[str, Any]] = queue.Queue()
+
+            def work() -> None:
+                try:
+                    events.put(("done", proxy.chat(body, on_text=lambda t: events.put(("text", t)))))
+                except BadRequest as exc:
+                    events.put(("error", exc))
+                except Exception as exc:  # noqa: BLE001 - reported to the client, never dropped
+                    events.put(("error", BadRequest(f"proxy error: {exc}", status=500, kind="api_error")))
+
+            threading.Thread(target=work, name="proxy-job", daemon=True).start()
+            try:
+                item: tuple[str, Any] | None = events.get(timeout=STREAM_FIRST_WAIT_S)
+            except queue.Empty:
+                item = None
+            if item is not None and item[0] == "error":
+                self._error(item[1])
                 return
-            include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
-            payload = b"".join(f"data: {json.dumps(c)}\n\n".encode()
-                               for c in stream_chunks(out, include_usage)) + b"data: [DONE]\n\n"
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
-            self.send_header("Content-Length", str(len(payload)))
-            self.send_header("X-Haruhi-Verified", verified)
+            self.send_header("Connection", "close")  # no length: the end of the body is the end of the answer
             self.end_headers()
-            self.wfile.write(payload)
+            self.close_connection = True
+            include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+            base = {"id": f"chatcmpl-{uuid.uuid4().hex}", "object": "chat.completion.chunk",
+                    "created": int(time.time()), "model": body.get("model") or ""}
+            streamed = ""
+            try:
+                while True:
+                    if item is None:
+                        self.wfile.write(b": keep-alive\n\n")
+                    elif item[0] == "text" and item[1]:
+                        delta = {"content": item[1]}
+                        if not streamed:
+                            delta = {"role": "assistant", **delta}
+                        self._event(_chunk(base, delta))
+                        streamed += item[1]
+                    elif item[0] == "done":
+                        for c in stream_chunks(item[1], include_usage, streamed, base):
+                            self._event(c)
+                        break
+                    elif item[0] == "error":
+                        exc = item[1]
+                        self._event({"error": {"message": str(exc), "type": exc.kind, "param": None,
+                                               "code": exc.code}})
+                        break
+                    self.wfile.flush()
+                    try:
+                        item = events.get(timeout=STREAM_KEEPALIVE_S)
+                    except queue.Empty:
+                        item = None
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except OSError:
+                # The client went away. The job still runs and, if accepted, is paid.
+                proxy.cfg.log("[proxy] client closed the stream; the job finishes and is paid if accepted")
+
+        def _event(self, data: dict[str, Any]) -> None:
+            self.wfile.write(f"data: {json.dumps(data)}\n\n".encode())
 
     return Handler
 

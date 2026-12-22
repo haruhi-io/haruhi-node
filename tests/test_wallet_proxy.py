@@ -85,6 +85,10 @@ class Messages(unittest.TestCase):
         self.assertEqual(chunks[0]["choices"][0]["delta"]["content"], "hello")
         self.assertEqual(chunks[1]["choices"][0]["finish_reason"], "stop")
         self.assertEqual(chunks[2]["usage"], {"total_tokens": 3})
+        # After "hel" was streamed, only the rest is sent.
+        rest = stream_chunks(out, include_usage=False, streamed="hel")
+        self.assertEqual(rest[0]["choices"][0]["delta"], {"content": "lo"})
+        self.assertEqual(len(rest), 2)
 
 
 class _FakeProxy(Proxy):
@@ -99,10 +103,13 @@ class _FakeProxy(Proxy):
     def models(self):
         return {"object": "list", "data": [{"id": "pouw-mock", "object": "model"}]}
 
-    def chat(self, body):
+    def chat(self, body, on_text=None):
         if body.get("tools"):
             raise BadRequest("tools and function calls are not supported by this network")
         self.asked.append(body)
+        if on_text is not None:
+            on_text("h")
+            on_text("i")
         return {"id": "c1", "object": "chat.completion", "created": 1, "model": "pouw-mock",
                 "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"},
@@ -149,8 +156,17 @@ class HTTPLayer(unittest.TestCase):
         self.assertEqual(r.headers["content-type"], "text/event-stream")
         events = [line[6:] for line in r.text.splitlines() if line.startswith("data: ")]
         self.assertEqual(events[-1], "[DONE]")
-        self.assertEqual(json.loads(events[0])["choices"][0]["delta"]["content"], "hi")
-        self.assertEqual(json.loads(events[2])["usage"]["total_tokens"], 2)
+        chunks = [json.loads(e) for e in events[:-1]]
+        self.assertEqual(chunks[0]["choices"][0]["delta"], {"role": "assistant", "content": "h"})
+        self.assertEqual(chunks[1]["choices"][0]["delta"], {"content": "i"})
+        self.assertEqual(chunks[2]["choices"][0]["finish_reason"], "stop")
+        self.assertTrue(chunks[2]["pouw"]["verified"]["ok"])
+        self.assertEqual(chunks[3]["usage"]["total_tokens"], 2)
+
+    def test_stream_error_before_any_text_is_a_status(self) -> None:
+        r = self.post({"messages": HI, "stream": True, "tools": [{"type": "function"}]})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("tools", r.json()["error"]["message"])
 
     def test_errors_look_like_openai(self) -> None:
         r = self.post({"messages": HI, "tools": [{"type": "function"}]})

@@ -4,14 +4,17 @@ their own wallet (`/v1/jobs`); the gateway holds no coins and pays nobody."""
 
 from __future__ import annotations
 
+import json
 import os
+import queue
+import threading
 import time
 import uuid
 from typing import Any
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from gateway import apidocs
@@ -469,6 +472,12 @@ class ResultBody(BaseModel):
     error: str | None = None
 
 
+class ChunkBody(BaseModel):
+    job_id: str
+    offset: int = Field(ge=0)
+    text: str
+
+
 MAX_PULL_BODY = 1 << 20
 
 
@@ -516,6 +525,23 @@ async def miner_result(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     try:
         pull.deliver(node_id, req.job_id, req.result, req.error)
+    except AuthError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"ok": True}
+
+
+@app.post("/v1/miner/chunk", tags=[TAG_MINERS], summary="Send more of a streamed job's answer")
+async def miner_chunk(request: Request) -> dict[str, Any]:
+    """Signed like `/v1/miner/poll`. For a job with `stream: true`: `text` is
+    the answer from character `offset` on. The final result must start with
+    everything sent here, or the job fails unpaid."""
+    node_id, body = await _signed(request)
+    try:
+        req = ChunkBody.model_validate_json(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        pull.chunk(node_id, req.job_id, req.offset, req.text)
     except AuthError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"ok": True}
@@ -763,6 +789,13 @@ class RunJobRequest(BaseModel):
     )
     sealed_prompt: str = Field(default="", description="Sealed prompts: the prompt encrypted under a fresh key K.")
     prompt_key: str = Field(default="", description="Sealed prompts: K sealed to the miner's `enc_pubkey`.")
+    stream: bool = Field(
+        default=False,
+        description="Read the answer as it is written: server-sent events instead of one JSON body. "
+        "`event: text` carries `{\"text\"}`, the next piece of the answer; then exactly one of "
+        "`event: completion` (the same body as without streaming) or `event: error` "
+        "(`{\"status\", \"detail\"}`, as an error status would carry). Text arrives before the "
+        "validators judge it: only `completion` means it was accepted and paid.")
 
 
 def _self_pay_error(status: int, error: str, message: str) -> HTTPException:
@@ -922,7 +955,7 @@ def prepare_job(body: PrepareJobRequest) -> dict[str, Any]:
 @app.post("/v1/jobs/{job_id}/run", response_model=ChatCompletionResponse, tags=[TAG_SELF_PAY],
           summary="Pay for and run a prepared job",
           responses=apidocs.example(apidocs.EX_COMPLETION_SELF, apidocs.RUN_ERRORS))
-def run_job(job_id: str, body: RunJobRequest) -> ChatCompletionResponse:
+def run_job(job_id: str, body: RunJobRequest) -> Any:
     """Step 2 of 2. Send the signed transfer. The gateway checks it is exactly
     the one asked for, runs the job on the chosen miner, has validators judge
     the answer, and only then hands your payment to the chain together with
@@ -933,7 +966,75 @@ def run_job(job_id: str, body: RunJobRequest) -> ChatCompletionResponse:
     way, so the miner can't be left unpaid. If anything fails (the miner,
     the judges, the chain), the hold is released, the payment is never
     applied, and your coins don't move. One job per paying address runs at
-    a time."""
+    a time.
+
+    With `stream: true` the answer comes as server-sent events while the
+    miner writes it (see `stream`). A miner that doesn't stream yet sends
+    its whole answer at the end."""
+    if body.stream:
+        return _run_streamed(job_id, body)
+    return _run_prepared(job_id, body)
+
+
+# A streamed run answers with an error status if it fails this fast
+# (a stale price, a busy payer); after that, failures come as an error event.
+STREAM_FIRST_WAIT_S = float(os.getenv("STREAM_FIRST_WAIT_S", "5"))
+STREAM_KEEPALIVE_S = 15.0  # a comment line while nothing is written, so proxies keep the connection
+
+
+def _sse(event: str, data: Any) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
+
+
+def _run_streamed(job_id: str, body: RunJobRequest) -> Response:
+    events: queue.Queue[tuple[str, Any]] = queue.Queue()
+
+    def work() -> None:
+        try:
+            events.put(("done", _run_prepared(job_id, body, on_text=lambda t: events.put(("text", t)))))
+        except HTTPException as exc:
+            events.put(("error", exc))
+        except Exception as exc:  # noqa: BLE001 - reported to the asker, never dropped
+            events.put(("error", HTTPException(500, {"error": "gateway_error", "message": str(exc)})))
+
+    threading.Thread(target=work, name=f"run-{job_id[:8]}", daemon=True).start()
+    try:
+        first: tuple[str, Any] | None = events.get(timeout=STREAM_FIRST_WAIT_S)
+    except queue.Empty:
+        first = None
+    if first is not None and first[0] == "error":
+        exc = first[1]
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}, headers=exc.headers)
+
+    def gen():
+        sent, item = "", first
+        while True:
+            if item is None:
+                yield ": keep-alive\n\n"
+            elif item[0] == "text":
+                if len(item[1]) > len(sent) and item[1].startswith(sent):
+                    yield _sse("text", {"text": item[1][len(sent):]})
+                    sent = item[1]
+            elif item[0] == "done":
+                out = item[1].model_dump()
+                full = out["choices"][0]["message"]["content"]
+                if full.startswith(sent) and len(full) > len(sent):
+                    yield _sse("text", {"text": full[len(sent):]})
+                yield _sse("completion", out)
+                return
+            else:
+                yield _sse("error", {"status": item[1].status_code, "detail": item[1].detail})
+                return
+            try:
+                item = events.get(timeout=STREAM_KEEPALIVE_S)
+            except queue.Empty:
+                item = None
+
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+def _run_prepared(job_id: str, body: RunJobRequest, on_text=None) -> ChatCompletionResponse:
     try:
         p = prepared.claim(job_id, body.payment)
     except SelfPayError as exc:
@@ -981,7 +1082,7 @@ def run_job(job_id: str, body: RunJobRequest) -> ChatCompletionResponse:
         try:
             result, attestation = orchestrator.execute(
                 p.job, miner_url_override=p.miner_endpoint or None, payment=body.payment,
-                payout_hint=p.payout_address,
+                payout_hint=p.payout_address, **({"on_text": on_text} if on_text is not None else {}),
             )
         except ModelMismatchError as exc:
             raise _self_pay_error(502, "model_mismatch", f"{exc}; nothing was spent") from exc

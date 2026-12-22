@@ -37,6 +37,9 @@ from haruhi_wallet.keys import is_public_key_hex
 MAX_SKEW_S = 120
 VALIDATOR_TTL_S = float(os.getenv("VALIDATOR_TTL_S", "60"))
 VOTE_TIMEOUT_S = float(os.getenv("VOTE_TIMEOUT_S", "30"))
+# Once a job's outcome is fixed, how long votes still on the way are waited
+# for. They count in the block, and validator pay goes by votes in the block.
+VOTE_GRACE_S = float(os.getenv("VOTE_GRACE_S", "1"))
 
 
 class ValidatorAuthError(ValueError):
@@ -167,12 +170,21 @@ def collect_signed_votes(
     result: JobResult,
     audit_beneficiary: str = "",
     spot: dict | None = None,
+    quorum: int | None = None,
+    grace_s: float = 0.0,
 ) -> list[ValidatorVote]:
     """Ask every drawn validator this gateway can reach, all at once, and
     return the valid signed votes. There are no spares to fall back on: a
     validator that doesn't answer simply doesn't count (chain/committee.py).
     With `audit_beneficiary`, collect audit votes for a dispute instead; with
-    `spot` as well, spot-check verdicts (validators may abstain)."""
+    `spot` as well, spot-check verdicts (validators may abstain).
+
+    With `quorum` (a job's own votes), stop waiting once the outcome is fixed
+    (docs/latency.md option A): `quorum` accepts are in, or so few answers
+    are still to come that `quorum` accepts can no longer be reached. Votes
+    arriving within `grace_s` after that still count; later ones are
+    dropped. The chain takes any quorum of valid votes from the committee,
+    so this changes how long the asker waits, not what the chain accepts."""
     reachable = [a for a in candidates if a in sources]
     want_commitment = job.commitment()
 
@@ -194,15 +206,32 @@ def collect_signed_votes(
     votes: list[ValidatorVote] = []
     if not reachable:
         return votes
-    with cf.ThreadPoolExecutor(max_workers=len(reachable)) as ex:
+    ex = cf.ThreadPoolExecutor(max_workers=len(reachable))
+    try:
         futures = {ex.submit(sources[a], job, result, audit_beneficiary, spot): a for a in reachable}
-        for fut in cf.as_completed(futures):
-            try:
-                v = fut.result()
-            except Exception:  # noqa: BLE001 - a validator that errors doesn't count
-                v = None
-            if ok(v, futures[fut]):
-                votes.append(v)
+        pending = set(futures)
+        fixed_at: float | None = None
+        while pending:
+            wait = None if fixed_at is None else max(0.0, fixed_at + grace_s - time.monotonic())
+            done, pending = cf.wait(pending, timeout=wait, return_when=cf.FIRST_COMPLETED)
+            if not done:
+                break  # the grace is over
+            for fut in done:
+                try:
+                    v = fut.result()
+                except Exception:  # noqa: BLE001 - a validator that errors doesn't count
+                    v = None
+                if ok(v, futures[fut]):
+                    votes.append(v)
+            if quorum is not None and fixed_at is None:
+                accepts = sum(1 for v in votes if v.accept)
+                if accepts >= quorum or accepts + len(pending) < quorum:
+                    fixed_at = time.monotonic()
+                    if grace_s <= 0:
+                        break
+    finally:
+        # Askers still waiting give up on their own timeout; nobody waits for them.
+        ex.shutdown(wait=False, cancel_futures=True)
     order = {a: i for i, a in enumerate(candidates)}
     return sorted(votes, key=lambda v: order[v.validator_id])
 

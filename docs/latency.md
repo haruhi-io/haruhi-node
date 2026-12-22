@@ -1,6 +1,6 @@
 # Latency: why an answer arrives late, and how to fix it
 
-**Written:** 2026-12-13. Status: **proposal**, nothing below is built yet.
+**Written:** 2026-12-13. Status: **options A and B built (2026-12-22), not deployed yet**; C not built. See "Built so far" at the end.
 
 ## What happens today
 
@@ -77,3 +77,16 @@ CPU generation speed is set by memory bandwidth: ~11 tok/s for the 8B on the fro
 2. Option B for unsealed jobs: miner chunk channel, SSE at the gateway, final verdict event, streamed-equals-signed check. Test with a client that expects the OpenAI chunk format and `stream: true`.
 3. Option B for sealed jobs, once confidentiality is checked.
 4. Pickup routing (C).
+
+## Built so far (2026-12-22, not deployed)
+
+Option B, end to end, with no consensus change:
+
+- **Miner** ([miner/worker.py](../miner/worker.py) `stream_prefix`, [miner/pull_client.py](../miner/pull_client.py)): for a job with `stream: true` (a field outside the commitment) the batch engine reports the text after each token, and the miner posts it to `POST /v1/miner/chunk` `{job_id, offset, text}`, at most every 0.25 s, from its own thread. It sends only what the final answer is sure to start with: it holds back the last characters a stop string could still cut, any think block, and trailing whitespace. gpt-oss (harmony) answers aren't streamed yet, because they are cut to the job's tokens only at the end. They arrive whole, as do answers from the one-at-a-time path (N_PARALLEL=1).
+- **Gateway** ([gateway/pull.py](../gateway/pull.py), [gateway/app.py](../gateway/app.py)): `/v1/miner/chunk` takes pieces only from the miner the job was handed to, in order, with resends ignored. `/v1/jobs/{id}/run` with `stream: true` answers with server-sent events: `text` pieces, then `completion` (the same body as without streaming) or `error`. A failure in the first `STREAM_FIRST_WAIT_S` (5 s) still gets its plain error status. A comment line every 15 s keeps proxies from closing a silent stream. **The final signed answer must start with everything streamed, or the job fails and the miner isn't paid** (point 3 above).
+- **Wallet** ([wallet/selfpay.py](../wallet/selfpay.py) `run`, `read_run_events`) and **proxy** ([wallet/proxy.py](../wallet/proxy.py)): the proxy turns the events into OpenAI `chat.completion.chunk`s as they arrive. The last chunk carries `pouw.verified`, since the proof is checked only once the answer is complete. Against a gateway or miner that doesn't stream, the whole answer arrives as one piece at the end, as before.
+- **Sealed jobs (point 4):** they stream too. Only the prompt is sealed; the answer reaches the gateway in plain text either way, so the pieces are exactly as private as the final answer.
+
+**Option A** ([gateway/validators.py](../gateway/validators.py) `collect_signed_votes`): a job's votes stop being waited for once `quorum` accepts are in, or once so few answers are still to come that `quorum` accepts can't be reached. Votes arriving within `VOTE_GRACE_S` (1 s) after that still count and are paid; later ones are dropped. Audit and spot-check panels still wait for every answer. When a failure is fixed early, fewer than `quorum` votes may be in, so the asker sees `validators_unavailable` where a full wait might have shown `rejected`. Either way nothing is spent.
+
+Still open: harmony streaming, C, and the numbers once deployed (time to first token, and whether reject or `validators_unavailable` rates rise on streamed jobs). If the asker goes away mid-stream, the job still runs and is paid if accepted, as the payment was signed for it.

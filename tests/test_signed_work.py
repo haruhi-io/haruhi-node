@@ -373,6 +373,43 @@ class ValidatorPoolTests(unittest.TestCase):
         self.assertEqual(sorted(v.validator_id for v in votes), sorted(j.validator_id for j in self.judges[:3]))
         self.assertTrue(all(v.signature_ok() and v.accept for v in votes))
 
+    def source(self, judge: JudgeValidator, delay: float, accept: bool = True):
+        """A vote source that answers after `delay` seconds, accepting or not."""
+        if not accept:
+            judge._verdicts[(self.job.job_id, self.job.commitment(), self.result.output_hash)] = False
+
+        def ask(job, res, ben="", spot=None):
+            time.sleep(delay)
+            return judge.evaluate(job, res)
+        return ask
+
+    def collect(self, delays_accepts, quorum, grace_s=0.0):
+        sources = {j.validator_id: self.source(j, d, a) for j, (d, a) in zip(self.judges, delays_accepts)}
+        started = time.monotonic()
+        votes = collect_signed_votes(list(sources), sources, self.job, self.result, quorum=quorum, grace_s=grace_s)
+        return votes, time.monotonic() - started
+
+    def test_stops_once_a_quorum_accepts(self) -> None:
+        votes, took = self.collect([(0.0, True), (0.05, True), (3.0, True)], quorum=2)
+        self.assertLess(took, 1.5)
+        self.assertEqual(len(votes), 2)
+        self.assertTrue(all(v.accept for v in votes))
+
+    def test_stops_once_a_quorum_is_out_of_reach(self) -> None:
+        votes, took = self.collect([(0.0, False), (0.05, False), (3.0, True)], quorum=2)
+        self.assertLess(took, 1.5)
+        self.assertEqual([v.accept for v in votes], [False, False])
+
+    def test_votes_within_the_grace_still_count(self) -> None:
+        votes, took = self.collect([(0.0, True), (0.0, True), (0.2, True), (3.0, True)], quorum=2, grace_s=0.6)
+        self.assertLess(took, 1.5)
+        self.assertEqual(len(votes), 3)  # the 0.2 s vote is in, the 3 s one is not
+
+    def test_without_a_quorum_everyone_is_waited_for(self) -> None:
+        votes, took = self.collect([(0.0, True), (0.0, True), (0.4, True)], quorum=None)
+        self.assertGreaterEqual(took, 0.35)
+        self.assertEqual(len(votes), 3)  # audits and spot checks: every answer counts
+
     def test_a_foreign_vote_does_not_count(self) -> None:
         t_ready = threading.Event()
 

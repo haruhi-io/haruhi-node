@@ -33,6 +33,7 @@ to you.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import httpx
@@ -314,17 +315,66 @@ def sealed_fields(prepared: dict[str, Any], messages: list[dict[str, str]]) -> d
 
 
 def run(gateway: str, job_id: str, tx: TransferTx | None, client: httpx.Client | None = None,
-        sealed: dict[str, str] | None = None) -> dict[str, Any]:
+        sealed: dict[str, str] | None = None, on_text=None) -> dict[str, Any]:
     """Step 2: hand over the signed payment (and a sealed prompt) and get the
-    answer. `tx` is None for a bootstrap job, which has no payment."""
+    answer. `tx` is None for a bootstrap job, which has no payment. With
+    `on_text(piece)` the answer is streamed: each piece is passed on as the
+    miner writes it, before anyone has judged it; the return value is the
+    final completion, as without streaming."""
     own = client is None
     client = client or httpx.Client(timeout=300.0)
+    url = f"{gateway.rstrip('/')}/v1/jobs/{job_id}/run"
+    payload = {**({"payment": tx.model_dump()} if tx is not None else {}), **(sealed or {})}
     try:
-        return _post(client, f"{gateway.rstrip('/')}/v1/jobs/{job_id}/run",
-                     {**({"payment": tx.model_dump()} if tx is not None else {}), **(sealed or {})})
+        if on_text is None:
+            return _post(client, url, payload)
+        with client.stream("POST", url, json={**payload, "stream": True}) as resp:
+            if not resp.headers.get("content-type", "").startswith("text/event-stream"):
+                resp.read()
+                try:
+                    body = resp.json()
+                except ValueError:
+                    body = resp.text
+                if resp.status_code >= 400:
+                    raise GatewayError(resp.status_code, body)
+                # A gateway that doesn't stream yet: the whole answer at once.
+                text = ((body.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                if text:
+                    on_text(text)
+                return body
+            return read_run_events(resp.iter_lines(), on_text)
     finally:
         if own:
             client.close()
+
+
+def read_run_events(lines, on_text) -> dict[str, Any]:
+    """The completion from a streamed `/run` (server-sent events), passing
+    each `text` piece to `on_text`. Raises GatewayError for an `error` event
+    or a stream that ends without a completion."""
+    event, data = "", []
+    for line in lines:
+        if line.startswith(":"):
+            continue  # keep-alive
+        if line.startswith("event:"):
+            event = line[6:].strip()
+        elif line.startswith("data:"):
+            data.append(line[5:].lstrip())
+        elif line == "":
+            if data:
+                try:
+                    body = json.loads("\n".join(data))
+                except ValueError:
+                    raise GatewayError(502, f"bad event from the gateway: {data[0][:200]}") from None
+                if event == "text":
+                    on_text(str(body.get("text", "")))
+                elif event == "completion":
+                    return body
+                elif event == "error":
+                    raise GatewayError(int(body.get("status") or 502), {"detail": body.get("detail")})
+            event, data = "", []
+    raise GatewayError(502, "the gateway's stream ended before the answer was complete; "
+                            "if a payment was held, the chain releases it unless the job settled")
 
 
 def chain_tip(chain_urls: list[str], client: httpx.Client) -> int | None:
@@ -422,6 +472,7 @@ def pay_and_run(
     max_miner_skips: int = 2,
     miner_address: str = "",
     accept_terms: str = "",
+    on_text=None,
 ) -> dict[str, Any]:
     """Prepare, check, sign, run, verify. `gateway` may be a list: the first
     that takes the job is used (no single gateway can lock you out).
@@ -431,7 +482,9 @@ def pay_and_run(
     most `max_miner_skips` further ones, so a gateway can't walk you down the
     list to a miner of its own. Returns the completion with `pouw.verified`
     = {"ok", "problems"} and `pouw.record` (keep it to `dispute` later).
-    `accept_terms`: the terms version accepted (sent with `prepare`)."""
+    `accept_terms`: the terms version accepted (sent with `prepare`).
+    `on_text(piece)` streams the answer as it is written (see `run`); the
+    proof is checked only once it is complete."""
     import uuid
 
     gateways = [gateway] if isinstance(gateway, str) else list(gateway)
@@ -489,7 +542,7 @@ def pay_and_run(
                 raise SelfPayRefused("not signing: cancelled")
             tx = sign_request(pay, keypair)
         out = run(gateway, prepared["job_id"], tx, client=client,
-                  sealed=sealed_fields(prepared, messages) if seal else None)
+                  sealed=sealed_fields(prepared, messages) if seal else None, on_text=on_text)
         problems = verify_answer(out, prepared["job_commitment"], chain_url, client,
                                  seed_height=prepared["job"].get("seed_height"))
         pouw = out.setdefault("pouw", {})

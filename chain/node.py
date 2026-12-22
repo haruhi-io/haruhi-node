@@ -2529,10 +2529,23 @@ def seal_block(now: float | None = None) -> dict[str, Any] | None:
     return block
 
 
+# Set once the first round of peer polls is over (each peer answered or
+# failed). A sealer with SEED_PEERS waits for it, so a node that starts behind
+# catches up before it seals: otherwise it could seal a height its peers have
+# already filled, and for an address that has just moved here from another
+# node, that is a double seal (docs/pouw.md "Who seals"). A round where every
+# peer is down still counts, so a lone node seals on.
+_peers_checked = threading.Event()
+
+
+def _may_seal() -> bool:
+    return AUTO_SEAL and not (SEED_PEERS and not _peers_checked.is_set())
+
+
 def _sealer_loop() -> None:
     while True:
         time.sleep(1.0)
-        if not AUTO_SEAL:
+        if not _may_seal():
             continue
         try:
             block = seal_block()
@@ -3756,7 +3769,25 @@ def _peer_loop() -> None:
             poll_peers_once()
         except Exception as exc:  # noqa: BLE001
             print(f"[chain] peer poll failed: {exc}")
+        finally:
+            if not _peers_checked.is_set():
+                _finish_first_round()
         time.sleep(PEER_POLL_S)
+
+
+FIRST_SYNC_WAIT_S = 300.0  # how long a starting sealer waits for its first syncs
+
+
+def _finish_first_round(wait_s: float | None = None) -> None:
+    """End the first round of peer polls: wait for the syncs it queued (they
+    run in the background), at most FIRST_SYNC_WAIT_S, then let the sealer go."""
+    deadline = time.monotonic() + (FIRST_SYNC_WAIT_S if wait_s is None else wait_s)
+    while time.monotonic() < deadline:
+        with _chain_lock:
+            if not _syncing:
+                break
+        time.sleep(0.2)
+    _peers_checked.set()
 
 
 def _gossip(path: str, body: bytes, urls: list[str]) -> None:

@@ -30,6 +30,15 @@ class LoadKeypairsTests(unittest.TestCase):
         kps = pull.load_keypairs([self.a, self.b], "validator")
         self.assertEqual([validator_address(k.public_key_hex) for k in kps], addrs)
 
+    def test_a_file_can_name_its_own_label(self) -> None:
+        from proto.signing import validator_address
+
+        v, m = _wallet(self.a), _wallet(self.b, "miner")
+        kps = pull.load_keypairs([self.a, f"{self.b}#miner"], "validator")
+        self.assertEqual([validator_address(k.public_key_hex) for k in kps], [v, m])
+        with self.assertRaisesRegex(SystemExit, "no key labelled 'validator'"):
+            pull.load_keypairs([self.b], "validator")
+
     def test_a_missing_file_is_an_error_not_a_new_key(self) -> None:
         with self.assertRaisesRegex(SystemExit, "no wallet file"):
             pull.load_keypairs([self.a], "validator")

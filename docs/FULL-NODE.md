@@ -139,7 +139,7 @@ docker compose up -d        # add --profile validator to judge as well
   signed at one height get it banned from sealing for a week.
 - **Validators** (`--profile validator`) run `python -m validator.pull`: every
   key in `VALIDATOR_WALLET` (wallet files in the validator volume,
-  comma-separated) long-polls this gateway and every one in `OTHER_GATEWAYS`,
+  comma-separated; `file.json#label` for a key not labelled `validator`) long-polls this gateway and every one in `OTHER_GATEWAYS`,
   so it votes through whichever is up and needs no open port. It never
   creates a key. A key must judge from one place only: stop any other copy
   first, since two copies can sign two different votes for one job.

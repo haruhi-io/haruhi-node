@@ -4,7 +4,8 @@
         python -m validator.pull
 
 Each wallet file holds one validator key (label VALIDATOR_LABEL, default
-"validator"); every key judges in this one process. It connects out to every
+"validator", or the one after a `#`: `/data/payout.json#miner`); every key
+judges in this one process. It connects out to every
 gateway in GATEWAY_URL and long-polls for the jobs the chain drew it for
 (validator/pull_client.py), so it needs no open port, and it keeps voting
 through whichever gateway is up. Spot checks that need a model to recompute
@@ -39,13 +40,15 @@ def load_keypairs(paths: list[str], label: str) -> list[Any]:
     if not paths:
         raise SystemExit("set VALIDATOR_WALLET: one or more wallet files, comma-separated")
     out, seen = [], set()
-    for path in paths:
+    for entry in paths:
+        path, _, own = entry.partition("#")
+        want = own or label
         if not Path(path).is_file():
             raise SystemExit(f"no wallet file at {path}")
         store = WalletStore(path)
-        if label not in {a.label for a in store.accounts}:
-            raise SystemExit(f"{path} has no key labelled {label!r} (VALIDATOR_LABEL)")
-        kp = store.keypair(label)
+        if want not in {a.label for a in store.accounts}:
+            raise SystemExit(f"{path} has no key labelled {want!r}")
+        kp = store.keypair(want)
         addr = validator_address(kp.public_key_hex)
         if addr in seen:
             raise SystemExit(f"{addr} is in VALIDATOR_WALLET twice")

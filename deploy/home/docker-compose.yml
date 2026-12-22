@@ -150,6 +150,9 @@ services:
       GATEWAY_URL: http://gateway:8080
       MINER_ADDRESS: ${MINER_ADDRESS:-}
       MINER_AUTH: ${MINER_AUTH:-}   # only if MINER_ADDRESS's key is not in this miner's wallet
+      # 0 while the payout key judges elsewhere (since 2026-12-22 on the second
+      # node, deploy/node): one key must never judge from two places.
+      VALIDATE: ${MINER_VALIDATE:-1}
       MODEL_ID: ${MODEL_ID:-tinyllama-1.1b-q4}
       N_PARALLEL: ${N_PARALLEL:-4}
       N_THREADS: ${N_THREADS:-}

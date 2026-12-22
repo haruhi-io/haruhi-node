@@ -13,6 +13,10 @@ from typing import Any
 
 from collections import OrderedDict
 
+from proto.chat import (
+    DEFAULT_SYSTEM_PROMPT, JSON_GBNF, ChatError, ChatPrompt, encode_embeddings, encode_tool_output,
+    parse_chat, parse_embed, parse_tool_calls, template_messages, template_tools, uses_grammar,
+)
 from proto.schemas import InferenceJob, JobResult, job_accepted
 
 
@@ -24,8 +28,7 @@ class MinerBusyError(RuntimeError):
     """The queue for the loaded model is full; the caller should retry elsewhere."""
 
 
-SYSTEM_PROMPT = "You are a helpful assistant on the PoUW mineable network."
-_ROLES = ("system", "user", "assistant")
+SYSTEM_PROMPT = DEFAULT_SYSTEM_PROMPT
 
 # Reasoning models (Qwen3) think out loud by default, so users would pay for
 # hidden reasoning tokens. For models flagged `disable_thinking` in the
@@ -74,17 +77,21 @@ class _Partial:
 
 # gpt-oss speaks the "harmony" format: an analysis channel (its reasoning),
 # then the answer on the final channel. Only the final channel is the answer.
-_HARMONY_FINAL = "<|channel|>final<|message|>"
+# The final channel's header. The model may add a format to it, as in
+# "<|channel|>final <|constrain|>json<|message|>", for structured answers.
+_HARMONY_FINAL = re.compile(r"<\|channel\|>final(?:\s*<\|constrain\|>[^<]*)?<\|message\|>")
 _HARMONY_ENDS = ("<|return|>", "<|end|>", "<|start|>", "<|call|>")
 
 
 def harmony_final(text: str) -> str:
     """The final-channel answer from harmony output; "" if the model never got
     to one (it spent its whole budget reasoning)."""
-    i = text.rfind(_HARMONY_FINAL)
-    if i < 0:
+    last = None
+    for last in _HARMONY_FINAL.finditer(text):
+        pass
+    if last is None:
         return "" if "<|channel|>" in text else text.strip()
-    out = text[i + len(_HARMONY_FINAL):]
+    out = text[last.end():]
     for end in _HARMONY_ENDS:
         out = out.split(end, 1)[0]
     return out.strip()
@@ -102,23 +109,11 @@ def registry_flags(model_id: str) -> dict[str, Any]:
     return {}
 
 
-def chat_messages(prompt: str) -> list[dict[str, str]]:
-    """The gateway sends chats flattened as "role: text" lines. Turn them back
-    into messages so the model's own chat template is used (a raw "user: ..."
-    completion makes small models echo roles or ramble)."""
-    msgs: list[dict[str, str]] = []
-    if prompt.lstrip().startswith(tuple(r + ":" for r in _ROLES)):
-        for line in prompt.strip().split("\n"):
-            head, sep, rest = line.partition(":")
-            if sep and head.strip() in _ROLES:
-                msgs.append({"role": head.strip(), "content": rest.strip()})
-            elif msgs:
-                msgs[-1]["content"] += "\n" + line
-    if not msgs:
-        msgs = [{"role": "user", "content": prompt}]
-    if msgs[0]["role"] != "system":
-        msgs.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
-    return msgs
+def chat_messages(prompt: str) -> list[dict[str, Any]]:
+    """The messages a chat job's prompt holds (proto/chat.py), as the model's
+    chat template gets them: the network's system prompt first when there is
+    none, the JSON-mode instruction added to it."""
+    return template_messages(parse_chat(prompt))
 
 
 class MinerWorker:
@@ -185,6 +180,10 @@ class MinerWorker:
         self._engine: Any = None
         self._chat_formatter: Any = None
         flags = registry_flags(self.model_id)
+        # "embed": an embedding model, which takes only embedding jobs (docs/BUILDERS.md).
+        self.job_kind = str(flags.get("job_kind") or "text")
+        # How the model writes tool calls ("hermes", "harmony"); "" = it can't.
+        self.tool_format = str(flags.get("tool_format") or "")
         self.disable_thinking = bool(flags.get("disable_thinking"))
         # Harmony models (gpt-oss): reasoning effort written into the prompt, and
         # extra tokens for the hidden analysis so it doesn't eat the answer's budget.
@@ -230,6 +229,13 @@ class MinerWorker:
                 f"(n_ctx={self.n_ctx}, n_threads={self.n_threads}/{self.n_threads_batch}, "
                 f"n_gpu_layers={self.n_gpu_layers})"
             )
+            if self.job_kind == "embed":
+                self._llm = Llama(model_path=str(p), embedding=True, n_ctx=self.n_ctx, n_threads=self.n_threads,
+                                  n_threads_batch=self.n_threads_batch, n_gpu_layers=self.n_gpu_layers,
+                                  verbose=os.getenv("LLAMA_VERBOSE", "0") in ("1", "true", "True"))
+                self.backend = "llama"
+                print(f"[miner] embedding model ready as model_id={self.model_id}")
+                return
             batched = self.n_parallel > 1
             self._llm = Llama(
                 model_path=str(p),
@@ -344,37 +350,68 @@ class MinerWorker:
         (harmony) answers aren't streamed yet: the answer is cut to the job's
         tokens only at the end."""
         tokens, stop = self._prompt_tokens(job)
+        cp = self._chat(job)
         budget = job.max_tokens + (self.reasoning_budget if self.harmony else 0)
+        grammar = JSON_GBNF if uses_grammar(cp, self.harmony) else ""
         on_text = None
-        if on_partial is not None and not self.harmony:
+        # A tool job's answer is a JSON document made at the end: nothing to stream.
+        if on_partial is not None and not self.harmony and not cp.uses_tools:
             emit = _Partial(on_partial)
             think = self.disable_thinking
             on_text = lambda raw: emit(stream_prefix(raw, stop, think))  # noqa: E731
         trace = None
         if job.sample_seed >= 0:
             req = self._engine.generate(tokens, budget, temperature=job.temperature, stop=stop,
-                                        job_seed=job.sample_seed, on_text=on_text)
+                                        job_seed=job.sample_seed, on_text=on_text, grammar=grammar)
             raw, n_out, trace = req.text, len(req.out), req.trace
-        elif on_text is not None:
+        elif on_text is not None or grammar:
             req = self._engine.generate(tokens, budget, temperature=job.temperature, stop=stop,
-                                        on_text=on_text)
+                                        on_text=on_text, grammar=grammar)
             raw, n_out = req.text, len(req.out)
         else:
             raw, n_out = self._engine.submit(tokens, budget, temperature=job.temperature, stop=stop)
-        text, n = self._final_answer(raw, n_out, job.max_tokens)
+        text, n = self._final_answer(raw, n_out, job)
         return text, n, trace
 
-    def _final_answer(self, raw: str, n_out: int, max_tokens: int) -> tuple[str, int]:
-        """(answer, tokens counted) from the engine's raw text."""
+    @staticmethod
+    def _chat(job: InferenceJob) -> ChatPrompt:
+        try:
+            return parse_chat(job.prompt)
+        except ChatError as exc:
+            raise ValueError(f"refusing the job: {exc}") from exc
+
+    def _final_answer(self, raw: str, n_out: int, job: InferenceJob) -> tuple[str, int]:
+        """(answer, tokens counted) from the engine's raw text. A tool job's
+        answer is the tool-format document (proto/chat.py encode_tool_output)."""
+        cp = self._chat(job)
+        if cp.uses_tools and self.tool_format:
+            content, calls = parse_tool_calls(raw, self.tool_format, cp, job.prompt)
+            if self.harmony:
+                if calls:
+                    # The hidden analysis is the miner's cost: only the calls are counted.
+                    n = len(self._llm.tokenize(encode_tool_output("", calls).encode("utf-8"), add_bos=False,
+                                               special=False)) if self._llm is not None else 1
+                    return encode_tool_output("", calls), max(1, min(n, job.max_tokens))
+                text, n = self._harmony_answer(raw, job.max_tokens)
+                return encode_tool_output(text, []), n
+            if self.disable_thinking:
+                content = strip_thinking(content)
+            return encode_tool_output(content, calls), max(1, n_out)
         if self.harmony:
-            return self._harmony_answer(raw, max_tokens)
-        return self._clean(raw), max(1, n_out)
+            text, n = self._harmony_answer(raw, job.max_tokens)
+        else:
+            text, n = self._clean(raw), max(1, n_out)
+        if cp.uses_tools:
+            return encode_tool_output(text, []), n  # a model that can't call tools still answers in the format
+        return text, n
 
     def _prompt_tokens(self, job: InferenceJob) -> tuple[list[int], list[str]]:
         """(prompt token ids, stop strings) exactly as this model is prompted."""
         llm = self._llm
         if self._chat_formatter is not None:
-            res = self._chat_formatter(messages=chat_messages(job.prompt))
+            cp = self._chat(job)
+            tools = template_tools(cp) if self.tool_format else None
+            res = self._chat_formatter(messages=template_messages(cp), **({"tools": tools} if tools else {}))
             stop = res.stop if isinstance(res.stop, list) else ([res.stop] if res.stop else [])
             prompt = res.prompt + (EMPTY_THINK if self.disable_thinking else "")
             if self.reasoning_effort:
@@ -412,13 +449,15 @@ class MinerWorker:
                 metrics={"reveal": self.reveal(job.reveal_job_id, job.reveal_positions)},
             )
         if not job_accepted(job.job_kind, job.params):
-            raise ValueError(f"this miner only runs text jobs, not {job.job_kind!r}")
+            raise ValueError(f"this network doesn't run this job (kind {job.job_kind!r}, params {job.params})")
+        if job.job_kind != self.job_kind:
+            raise ValueError(f"this miner runs {self.job_kind} jobs, not {job.job_kind!r}")
         if self._llm is not None and job.model_id and job.model_id not in self.served_model_ids():
             # Never answer for a model this machine is not running.
             raise ModelNotServedError(
                 f"job asks for {job.model_id!r}; this miner serves {self.served_model_ids()}"
             )
-        if job.sample_seed >= 0:
+        if job.sample_seed >= 0 and job.job_kind == "text":
             from proto.trace import revealable
 
             # Never take a traced job this miner couldn't answer a spot check for.
@@ -444,7 +483,10 @@ class MinerWorker:
     def _run_job(self, job: InferenceJob, on_partial=None) -> JobResult:
         started = time.perf_counter()
         run, prompt_key = self._open(job)
-        if self._llm is not None:
+        if job.job_kind == "embed":
+            output, tokens = self._run_embed(run)
+            backend, trace = ("llama" if self._llm is not None else "mock"), None
+        elif self._llm is not None:
             output, tokens, trace = self._run_llama_serialized(run, on_partial)
             backend = "llama"
         else:
@@ -654,11 +696,11 @@ class MinerWorker:
         pin = registry_flags(model_id).get("gguf_sha256")
         if not pin or self._llm is None:
             return True
-        stamp = Path(str(self.model_path) + ".sha256")
-        try:
-            return stamp.is_file() and stamp.read_text().strip() == pin
-        except OSError:
-            return False
+        from miner.capacity import model_file_sha256
+
+        # The stamp miner.launch writes after a download, else one hash of the
+        # file (kept in memory), so a hand-placed copy counts too.
+        return model_file_sha256(self.model_path) == pin
 
     def spot_check(self, job: InferenceJob, output_text: str, reveal: Any, trace_root: str, trace_len: int,
                    positions: list[int], tokens_generated: int | None = None) -> tuple[bool | None, str]:
@@ -685,7 +727,7 @@ class MinerWorker:
             hit = next((s for s in stop if s and s in raw), None)
             if hit is not None:
                 raw = raw[: raw.index(hit)]
-            text, n = self._final_answer(raw, len(emitted), job.max_tokens)
+            text, n = self._final_answer(raw, len(emitted), job)
             if text != output_text:
                 return False, "the answer is not what the committed tokens spell"
             if tokens_generated is not None and int(tokens_generated) != n:
@@ -697,6 +739,15 @@ class MinerWorker:
             finally:
                 with self._count_lock:
                     self.in_flight -= 1
+            if uses_grammar(self._chat(job), self.harmony):
+                # JSON mode: the miner had to penalise what the grammar forbade, so do the same.
+                from miner.batch_engine import GrammarError, penalize
+
+                try:
+                    masks = self._engine.grammar_masks(JSON_GBNF, emitted, positions)
+                except GrammarError as exc:
+                    return False, f"the committed tokens break the job's JSON grammar: {exc}"
+                mine = {p: penalize(mine[p], masks[p]) for p in positions}
         for leaf in reveal["leaves"]:
             diff = compare_logits(leaf["ids"], leaf["logits"], mine[int(leaf["position"])])
             if diff:
@@ -747,20 +798,9 @@ class MinerWorker:
         return set(c["candidates"]) if c else set()
 
     def _format_prompt(self, job: InferenceJob) -> str:
-        """Turn gateway-style 'role: text' blobs into a simple chat prompt."""
-        text = job.prompt.strip()
-        if "\n" in text and (": " in text.split("\n", 1)[0]):
-            # Already multi-turn from gateway
-            return (
-                "You are a helpful assistant on the PoUW network. "
-                "Answer clearly and completely.\n\n"
-                f"{text}\nassistant:"
-            )
-        return (
-            "You are a helpful assistant on the PoUW network. "
-            "Answer clearly and completely.\n\n"
-            f"user: {text}\nassistant:"
-        )
+        """A plain-text chat prompt, for a model without a chat template."""
+        lines = [f"{m['role']}: {m['content']}" for m in chat_messages(job.prompt)]
+        return "\n".join(lines) + "\nassistant:"
 
     def _run_llama(self, job: InferenceJob) -> tuple[str, int]:
         assert self._llm is not None
@@ -768,22 +808,26 @@ class MinerWorker:
         # Prefer chat API when available (many instruction GGUFs)
         if hasattr(self._llm, "create_chat_completion"):
             try:
+                cp = self._chat(job)
                 messages = chat_messages(job.prompt)
                 if self.disable_thinking:
                     # Qwen3's soft switch; the chat API can't take enable_thinking.
                     messages[-1] = {**messages[-1], "content": messages[-1]["content"] + " /no_think"}
+                extra: dict[str, Any] = {}
+                if self.tool_format and template_tools(cp):
+                    extra["tools"] = template_tools(cp)
+                if uses_grammar(cp, self.harmony):
+                    extra["response_format"] = {"type": "json_object"}
                 result = self._llm.create_chat_completion(
                     messages=messages,
                     temperature=job.temperature,
                     max_tokens=job.max_tokens,
+                    **extra,
                 )
-                text = self._clean(result["choices"][0]["message"]["content"] or "")
+                raw = result["choices"][0]["message"]["content"] or ""
                 usage = result.get("usage") or {}
-                tokens = int(
-                    usage.get("completion_tokens")
-                    or max(1, len(text.split()))
-                )
-                return text, tokens
+                tokens = int(usage.get("completion_tokens") or max(1, len(raw.split())))
+                return self._final_answer(raw, tokens, job)
             except Exception:  # noqa: BLE001 — fall through to completion
                 pass
 
@@ -794,21 +838,100 @@ class MinerWorker:
             echo=False,
             stop=["\nuser:", "\nsystem:"],
         )
-        text = self._clean(result["choices"][0]["text"])
+        raw = result["choices"][0]["text"]
         usage = result.get("usage") or {}
-        tokens = int(usage.get("completion_tokens") or max(1, len(text.split())))
-        return text, tokens
+        tokens = int(usage.get("completion_tokens") or max(1, len(raw.split())))
+        return self._final_answer(raw, tokens, job)
 
     def _run_mock(self, job: InferenceJob) -> tuple[str, int]:
+        """A deterministic answer in the shape the job asks for: plain text, a
+        JSON object (JSON mode), or a call to the first tool (tool jobs whose
+        last message is the user's)."""
+        cp = self._chat(job)
         digest = hashlib.sha256(f"{job.job_id}:{job.prompt}".encode()).hexdigest()[:12]
-        prompt_snip = " ".join(job.prompt.strip().split()[:24])
+        prompt_snip = " ".join(cp.text().strip().split()[:24])
         text = (
             f"PoUW mock completion [{digest}]. "
             f"Addressing: {prompt_snip}. "
             f"This response is generated by {self.miner_id} for useful-work attestation."
         )
+        if cp.json_mode:
+            text = json.dumps({"answer": text, "miner": self.miner_id})
         tokens = max(8, min(job.max_tokens, len(text.split())))
+        if cp.uses_tools:
+            if cp.messages[-1]["role"] == "user":
+                fn = cp.tools[0]["function"]
+                args = _mock_arguments(fn.get("parameters") or {})
+                raw = f'<tool_call>\n{json.dumps({"name": fn["name"], "arguments": args})}\n</tool_call>'
+                content, calls = parse_tool_calls(raw, "hermes", cp, job.prompt)
+                return encode_tool_output(content, calls), tokens
+            return encode_tool_output(text, []), tokens
         return text, tokens
+
+    # ------------------------------------------------------------ embeddings
+
+    def _embed_tokens(self, inputs: list[str]) -> int:
+        if self._llm is None:
+            return sum(max(1, len(x.split())) for x in inputs)
+        return sum(len(self._llm.tokenize(x.encode("utf-8"), add_bos=True, special=False)) for x in inputs)
+
+    def embed_vectors(self, model_id: str, inputs: list[str]) -> list[list[float]] | None:
+        """This machine's own vectors for `inputs`, or None if it doesn't hold
+        `model_id` (what a validator recomputes with, docs/BUILDERS.md)."""
+        if (self.job_kind != "embed" or model_id not in self.served_model_ids()
+                or not self._holds_exact_model(model_id)):
+            return None
+        if self._llm is None:
+            return [_mock_vector(x) for x in inputs]
+        with self._llm_lock:
+            out = self._llm.embed(inputs, normalize=True)
+        return [list(map(float, v)) for v in out]
+
+    def _run_embed(self, job: InferenceJob) -> tuple[str, int]:
+        """(answer, input tokens) of an embedding job. Refuses input longer
+        than the tokens it was paid for."""
+        try:
+            inputs = parse_embed(job.prompt)
+        except ChatError as exc:
+            raise ValueError(f"refusing the job: {exc}") from exc
+        tokens = self._embed_tokens(inputs)
+        if tokens > job.max_tokens:
+            raise ValueError(f"refusing the job: the input is {tokens} tokens; {job.max_tokens} were paid for")
+        if self._llm is None and self.require_gguf:
+            raise RuntimeError("REQUIRE_GGUF=1 but no model loaded")
+        if self._llm is None:
+            vectors = [_mock_vector(x) for x in inputs]
+        else:
+            with self._count_lock:
+                if self.in_flight >= 1 + self.max_queue:
+                    raise MinerBusyError(f"miner busy: {self.in_flight} jobs in flight")
+                self.in_flight += 1
+            try:
+                with self._llm_lock:
+                    vectors = [list(map(float, v)) for v in self._llm.embed(inputs, normalize=True)]
+            finally:
+                with self._count_lock:
+                    self.in_flight -= 1
+        return encode_embeddings(vectors), max(1, tokens)
+
+
+def _mock_arguments(schema: dict[str, Any]) -> dict[str, Any]:
+    """The mock backend's tool arguments: a placeholder for each required one."""
+    blank = {"string": "mock", "integer": 0, "number": 0, "boolean": False, "array": [], "object": {}}
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    out: dict[str, Any] = {}
+    for key in schema.get("required") or []:
+        kind = (props.get(key) or {}).get("type", "string")
+        out[key] = blank.get(kind if isinstance(kind, str) else "string", "mock")
+    return out
+
+
+def _mock_vector(text: str, dim: int = 16) -> list[float]:
+    """The mock backend's "embedding": a pure function of the text."""
+    d = hashlib.sha256(text.encode("utf-8")).digest()
+    v = [(b - 127.5) / 127.5 for b in d[:dim]]
+    norm = sum(x * x for x in v) ** 0.5 or 1.0
+    return [x / norm for x in v]
 
 
 def main() -> None:

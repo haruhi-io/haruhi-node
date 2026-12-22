@@ -37,6 +37,16 @@ handle @chain_other {
 	respond "not public" 404
 }
 
+# Testnet faucet (docs/BUILDERS.md "Phase 5"), only its three routes. It limits
+# claims by the client IP this Caddy worked out from its trusted proxies, sent
+# as a header that replaces whatever the visitor sent. 502 where no faucet runs.
+@faucet path /faucet/info /faucet/challenge /faucet/claim
+handle @faucet {
+	reverse_proxy faucet:8090 {
+		header_up X-Haruhi-Client-IP {client_ip}
+	}
+}
+
 # Gateway: OpenAI-style API, model list, and the miner pull endpoints.
 handle {
 	reverse_proxy gateway:8080

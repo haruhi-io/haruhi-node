@@ -25,6 +25,9 @@ from validator.judge import JudgeValidator
 from wallet.selfpay import SelfPayRefused, check_request, sign_request
 from haruhi_wallet.store import WalletStore
 from haruhi_wallet.tx import TransferTx, build_signed_transfer
+from proto.schemas import prompt_from_messages
+
+HI_PROMPT = prompt_from_messages([{"role": "user", "content": "hi"}])
 
 from test_block_rate import _reset, tip_time, work
 
@@ -527,10 +530,10 @@ class WalletCheckTests(unittest.TestCase):
         self.me, self.miner = s.create("me").address, s.create("miner").address
         from proto.schemas import InferenceJob
         self.messages = [{"role": "user", "content": "hi"}]
-        job = InferenceJob(job_id="j1", model_id="pouw-cpu-8b", prompt="user: hi", temperature=0.7, max_tokens=64)
+        job = InferenceJob(job_id="j1", model_id="pouw-cpu-8b", prompt=HI_PROMPT, temperature=0.7, max_tokens=64)
         self.prepared = {
             "job_id": "j1",
-            "job": {"job_id": "j1", "model_id": "pouw-cpu-8b", "prompt": "user: hi", "temperature": 0.7,
+            "job": {"job_id": "j1", "model_id": "pouw-cpu-8b", "prompt": HI_PROMPT, "temperature": 0.7,
                     "max_tokens": 64},
             "job_commitment": job.commitment(),
             "payment": {"from_address": self.me, "to_address": self.miner, "atoms": 600, "fee_atoms": 400,

@@ -35,9 +35,10 @@ from miner.capacity import build_capacity_offer
 from miner.worker import MinerBusyError
 from miner.share import evaluate_share, share_reward_atoms
 from proto.capacity import CapacityOffer, QuoteRequest
+from proto.chat import ChatError, decode_output, job_prompt, parse_chat
 from proto.schemas import (
-    ChatCompletionRequest, ChatMessage, InferenceJob, JobResult, canonical_job_params,
-    job_accepted, job_kind_accepted, prompt_from_messages,
+    ChatCompletionRequest, ChatMessage, InferenceJob, JobResult, billable_units, canonical_job_params,
+    job_accepted, job_kind_accepted,
 )
 from haruhi_wallet.address import is_valid_address
 from haruhi_wallet.tx import TransferTx
@@ -48,6 +49,8 @@ USE_MARKET = os.getenv("USE_CAPACITY_MARKET", "1") not in ("0", "false", "False"
 # Used when a request names no model. Set it to whatever is reliably served
 # (the 8B at launch). Never the largest model by default.
 DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "pouw-cpu-8b")
+# Used for an embedding job that names no model (or pouw-auto).
+DEFAULT_EMBED_MODEL = os.getenv("DEFAULT_EMBED_MODEL", "nomic-embed-text-v1.5")
 # Prompts are not priced yet (the price covers max_tokens only),
 # and reading a long prompt is the slowest part of CPU inference. Miners refuse
 # prompts over their context (N_CTX, 2048 tokens on the frontier) anyway; this
@@ -380,7 +383,12 @@ def list_models() -> dict[str, Any]:
                     "sharding": m.sharding,
                     "description": m.description,
                     "work_weight": m.work_weight,
-                    "min_price_atoms_per_1k_tokens": floor_1k * m.work_weight if floor_1k else None,
+                    "min_price_atoms_per_1k_tokens": (
+                        (floor_1k * billable_units(m.job_kind, 1000, m.work_weight) // 1000) if floor_1k else None),
+                    # "text" models chat; "embed" models take embedding jobs.
+                    "job_kind": m.job_kind,
+                    # How it writes tool calls; null: it can't take `tools`.
+                    "tool_format": m.tool_format,
                 },
             }
         )
@@ -400,6 +408,8 @@ def list_models() -> dict[str, Any]:
                     "description": "Not in this gateway's catalog. Named by its file hash; names are miners' labels.",
                     "work_weight": 1,
                     "min_price_atoms_per_1k_tokens": floor_1k,
+                    "job_kind": "text",
+                    "tool_format": None,
                 },
             }
         )
@@ -606,27 +616,43 @@ def rewards(limit: int = 20) -> dict[str, Any]:
     return {"rewards": [r.model_dump() for r in ledger.recent(limit)]}
 
 
+def _readable(job: InferenceJob) -> Any:
+    """The job's chat prompt, or None when the gateway can't read it (sealed,
+    an embedding job, or broken)."""
+    if job.job_kind != "text" or (job.prompt_sha256 and not job.prompt):
+        return None
+    try:
+        return parse_chat(job.prompt)
+    except ChatError:
+        return None
+
+
 def _completion(job: InferenceJob, result: JobResult, attestation: Any, requested: str,
                 quote_info: Any, burned: int, to_miner: int, extra: dict[str, Any]) -> ChatCompletionResponse:
-    prompt_tokens = max(1, len(job.prompt.split()))
+    cp = _readable(job)
+    if job.job_kind == "embed":
+        # The tokens of an embedding job are its input; there is no output to count.
+        prompt_tokens, completion_tokens = result.tokens_generated, 0
+    else:
+        prompt_tokens = max(1, len(cp.text().split())) if cp is not None else 1
+        completion_tokens = result.tokens_generated
+    answer = decode_output(result.output_text, cp)
     return ChatCompletionResponse(
         id=f"chatcmpl-{uuid.uuid4().hex[:12]}",
         created=int(time.time()),
         model=job.model_id,
-        choices=[
-            {
-                "index": 0,
-                "message": {"role": "assistant", "content": result.output_text},
-                "finish_reason": "stop",
-            }
-        ],
+        choices=[{"index": 0, **answer}],
         usage={
             "prompt_tokens": prompt_tokens,
-            "completion_tokens": result.tokens_generated,
-            "total_tokens": prompt_tokens + result.tokens_generated,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
         },
         pouw={
             "job_id": job.job_id,
+            "job_kind": job.job_kind,
+            # What the miner signed (output_hash is its sha256). For a tool job
+            # it is the JSON the message above was decoded from.
+            "output_text": result.output_text,
             "requested_model": requested,
             "work_root": attestation.work_root(),
             "miner_id": result.miner_id,
@@ -764,7 +790,7 @@ class PrepareJobRequest(ChatCompletionRequest):
         "judge the job are drawn from it, so a gateway that can't choose it can't steer the draw.")
     prompt_sha256: str = Field(
         default="",
-        description="Sealed prompts: sha256 of the prompt (messages joined as `role: content` lines). "
+        description="Sealed prompts: sha256 of the prompt (the canonical JSON document of proto/chat.py). "
         "The gateway never sees the prompt; you send it encrypted to the miner in `/run`.")
     accept_terms: str = Field(
         default="",
@@ -772,7 +798,11 @@ class PrepareJobRequest(ChatCompletionRequest):
         "the gateway's terms are `required`; otherwise ignored.")
     job_kind: str = Field(
         default="text",
-        description="The kind of work. This network only accepts `text`.")
+        description="The kind of work: `text` (chat, takes `messages`) or `embed` (embeddings, takes "
+        "`input`; `max_tokens` is then the input tokens you pay for).")
+    input: str | list[str] | None = Field(
+        default=None,
+        description="Embedding jobs: the text or texts to embed (at most 64).")
     params: dict[str, Any] = Field(
         default_factory=dict,
         description="Kind-specific parameters. Text jobs send `{}`. `image_sha256` is reserved "
@@ -826,24 +856,35 @@ def prepare_job(body: PrepareJobRequest) -> dict[str, Any]:
         raise _self_pay_error(403, "payer_sanctioned", "this address is on the OFAC SDN list; this gateway can't serve it")
     _require_terms(body.payer_address, body.accept_terms)
     sealed = bool(body.prompt_sha256)
-    if sealed and (len(body.prompt_sha256) != 64 or body.messages):
-        raise _self_pay_error(400, "bad_request", "send either messages or a 64-hex prompt_sha256, not both")
-    if not sealed and not body.messages:
-        raise _self_pay_error(400, "bad_request", "messages is empty")
+    embed = body.job_kind == "embed"
+    if sealed and (len(body.prompt_sha256) != 64 or body.messages or body.input is not None):
+        raise _self_pay_error(400, "bad_request", "send either the prompt or a 64-hex prompt_sha256, not both")
     if not job_kind_accepted(body.job_kind):
         raise _self_pay_error(400, "job_kind_refused",
-                              f"this network only accepts text jobs, not {body.job_kind!r}")
+                              f"this network only accepts text and embed jobs, not {body.job_kind!r}")
+    prompt = ""
+    if not sealed:
+        try:
+            prompt = job_prompt(body.job_kind, messages=body.messages, tools=body.tools,
+                                tool_choice=body.tool_choice, response_format=body.response_format,
+                                embed_input=body.input)
+        except ChatError as exc:
+            raise _self_pay_error(400, "bad_request", str(exc)) from exc
     try:
         kind_params = canonical_job_params(body.params)
     except (TypeError, ValueError) as exc:
         raise _self_pay_error(400, "bad_request", str(exc)) from exc
     if not job_accepted(body.job_kind, kind_params):
         raise _self_pay_error(400, "job_kind_refused",
-                              "this network only accepts text jobs with empty params")
-    if not sealed and (err := _prompt_too_long(prompt_from_messages(body.messages))) is not None:
+                              "this network only accepts text and embed jobs with empty params")
+    if not sealed and (err := _prompt_too_long(prompt)) is not None:
         raise err
+    wants_tools = bool(body.tools) and body.tool_choice != "none"
     budget = _budget_atoms(body)
-    requested = body.model or DEFAULT_MODEL
+    requested = body.model or (DEFAULT_EMBED_MODEL if embed else DEFAULT_MODEL)
+    if embed and requested == AUTO_MODEL:
+        requested = DEFAULT_EMBED_MODEL
+    units = billable_units(body.job_kind, body.max_tokens, 1)  # before the model's weight
     try:
         chain_floor, min_fee = orchestrator.chain.burn_rules()
         # Quote over the floor, so a block sealed while the job runs doesn't void it.
@@ -860,7 +901,7 @@ def prepare_job(body: PrepareJobRequest) -> dict[str, Any]:
     market.refresh_offers()
     q = market.match(requested, body.max_tokens, budget, assign=True, require_payout=True,
                      require_sealing=sealed, miner_address=body.miner_address,
-                     floor_atoms=min_charge_for(floor, body.max_tokens))
+                     floor_atoms=min_charge_for(floor, units), job_kind=body.job_kind, tools=wants_tools)
     if not q.matched:
         raise HTTPException(
             status_code=_ERROR_STATUS.get(q.error, 503),
@@ -870,7 +911,15 @@ def prepare_job(body: PrepareJobRequest) -> dict[str, Any]:
     if q.payout_address == body.payer_address:
         raise _self_pay_error(409, "self_transfer", "the chosen miner pays out to your own address; "
                               "the chain refuses a transfer to yourself")
-    units = body.max_tokens * q.work_weight  # the most work the job can count as
+    info = market.get_model(q.model_id)
+    kind_served = info.job_kind if info is not None else "text"
+    if kind_served != body.job_kind:
+        raise _self_pay_error(400, "wrong_job_kind", f"{q.model_id} serves {kind_served} jobs, not "
+                              f"{body.job_kind}" + ("; pick an embedding model" if embed else ""))
+    if wants_tools and not (info is not None and info.tool_format):
+        raise _self_pay_error(400, "tools_unsupported", f"{q.model_id} can't call tools; models with a "
+                              "tool_format in GET /v1/models can")
+    units = billable_units(body.job_kind, body.max_tokens, q.work_weight)  # the most work the job can count as
     charge = max(q.quote_atoms, min_charge_for(floor, units))
     priority = max(body.priority_atoms, int((body.priority_coins or 0) * ATOMS_PER_COIN))
     to_miner, burn = split_charge(charge + priority, units, floor, extra_burn=priority)
@@ -899,7 +948,7 @@ def prepare_job(body: PrepareJobRequest) -> dict[str, Any]:
         job_kind=body.job_kind,
         params=kind_params,
         model_id=q.model_id,
-        prompt="" if sealed else prompt_from_messages(body.messages),
+        prompt=prompt,
         prompt_sha256=body.prompt_sha256,
         temperature=body.temperature,
         max_tokens=body.max_tokens,
@@ -1017,7 +1066,7 @@ def _run_streamed(job_id: str, body: RunJobRequest) -> Response:
                     sent = item[1]
             elif item[0] == "done":
                 out = item[1].model_dump()
-                full = out["choices"][0]["message"]["content"]
+                full = out["choices"][0]["message"].get("content") or ""
                 if full.startswith(sent) and len(full) > len(sent):
                     yield _sse("text", {"text": full[len(sent):]})
                 yield _sse("completion", out)
@@ -1056,7 +1105,8 @@ def _run_prepared(job_id: str, body: RunJobRequest, on_text=None) -> ChatComplet
                 floor, _ = orchestrator.chain.burn_rules()
         except httpx.HTTPError as exc:
             raise _self_pay_error(503, "chain_unreachable", f"cannot read the chain: {exc}") from exc
-        if not p.bootstrap and p.burn_atoms - p.job.priority_atoms < floor * p.job.max_tokens * p.job.work_weight:
+        units = billable_units(p.job.job_kind, p.job.max_tokens, p.job.work_weight)
+        if not p.bootstrap and p.burn_atoms - p.job.priority_atoms < floor * units:
             raise _self_pay_error(409, "price_moved", "the chain's burn floor rose since this job was "
                                   "prepared; prepare it again")
         try:

@@ -304,13 +304,17 @@ class CapacityMarket:
         require_payout: bool = False,
         require_sealing: bool = False,
         miner_address: str = "",
+        job_kind: str = "text",
+        tools: bool = False,
     ) -> Quote:
         """Pick a miner. `floor_atoms` is the least any job can cost (the chain's
         burn floor). `assign=True` means the job is really being sent, so the
         chosen miner moves to the back of the rotation; quotes leave it alone.
-        `require_payout` skips miners with no payout address (self-pay)."""
+        `require_payout` skips miners with no payout address (self-pay).
+        `job_kind` and `tools` narrow what pouw-auto may pick: a model of that
+        kind, and one that can call tools."""
         q = self._match(model_id, max_tokens, max_price_atoms, floor_atoms, require_payout, require_sealing,
-                        miner_address)
+                        miner_address, job_kind, tools)
         if assign and q.matched:
             self._assign_seq += 1
             self._last_assigned[q.miner_id] = self._assign_seq
@@ -318,14 +322,15 @@ class CapacityMarket:
 
     def _match(self, model_id: str, max_tokens: int, max_price_atoms: int | None,
                floor_atoms: int, require_payout: bool = False, require_sealing: bool = False,
-               miner_address: str = "") -> Quote:
+               miner_address: str = "", job_kind: str = "text", tools: bool = False) -> Quote:
         if model_id != AUTO_MODEL:
             return self._match_one(model_id, max_tokens, max_price_atoms, model_id, floor_atoms,
                                    require_payout, require_sealing, miner_address)
 
         # pouw-auto: largest live real model within budget. Never the mock backend.
         ladder = sorted(
-            (m for m in self.models.values() if size_rank(m) > 0),
+            (m for m in self.models.values()
+             if size_rank(m) > 0 and m.job_kind == job_kind and (m.tool_format or not tools)),
             key=lambda m: (-size_rank(m), m.model_id),
         )
         first_refusal: Quote | None = None

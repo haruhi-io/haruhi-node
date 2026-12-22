@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 from miner.worker import MinerWorker
-from proto.schemas import InferenceJob, JobResult
+from proto.schemas import InferenceJob, JobResult, prompt_from_messages
 from validator.judge import JudgeValidator
 
 # (prompt, answer). The gateway sends prompts as "user: ..." lines.
@@ -99,7 +99,8 @@ FILLER = [
 
 
 def run(validator: JudgeValidator, prompt: str, answer: str, job_id: str = "j"):
-    job = InferenceJob(job_id=job_id, model_id="m", prompt=f"user: {prompt}")
+    job = InferenceJob(job_id=job_id, model_id="m",
+                       prompt=prompt_from_messages([{"role": "user", "content": prompt}]))
     res = JobResult.from_output(job_id=job_id, miner_id="x", model_id="m", output_text=answer,
                                 tokens_generated=max(1, len(answer.split())), latency_ms=1.0)
     return validator.evaluate(job, res)

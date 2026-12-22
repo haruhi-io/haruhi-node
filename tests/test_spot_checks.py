@@ -214,6 +214,24 @@ class ReviewThreeTests(unittest.TestCase):
         with mock.patch("miner.worker.registry_flags", return_value={}):
             self.assertTrue(w._holds_exact_model("unpinned"))
 
+    def test_a_copy_without_a_stamp_is_hashed(self) -> None:
+        # A file placed by hand (no .sha256 stamp, maybe a read-only mount)
+        # counts when its hash is the pin, and only then.
+        import hashlib
+        import tempfile
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            gguf = Path(d) / "model.gguf"
+            gguf.write_bytes(b"weights")
+            w = mock_miner("")
+            w._llm = object()
+            w.model_path = str(gguf)
+            pin = hashlib.sha256(b"weights").hexdigest()
+            with mock.patch("miner.worker.registry_flags", return_value={"gguf_sha256": pin}):
+                self.assertTrue(w._holds_exact_model("m"))
+            with mock.patch("miner.worker.registry_flags", return_value={"gguf_sha256": "ab" * 32}):
+                self.assertFalse(w._holds_exact_model("m"))
+
 
 def mock_miner(payout: str) -> MinerWorker:
     return MinerWorker(model_id="pouw-mock", model_path="", require_gguf=False, payout_address=payout,

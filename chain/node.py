@@ -975,16 +975,23 @@ def _check_signed_entry(e: dict[str, Any], height: int, vwindow: ValidatorWindow
         return bad
     # Token counts and logit traces are text-job rules.
     # Fail closed: a kind with no rules of its own here is refused.
-    if e.get("job_kind") != "text":
-        return f"no work rules for job kind {e.get('job_kind')!r}"
+    kind = e.get("job_kind")
+    if kind not in ("text", "embed"):
+        return f"no work rules for job kind {kind!r}"
+    if kind == "embed":
+        # An embedding has no sampling to trace; its validators check it
+        # (docs/BUILDERS.md "Phase 4"). A trace would be spot-checked as text.
+        if e.get("trace_root") or e.get("trace_len"):
+            return "an embedding job carries no logit trace"
     if height < SPOT_CHECK_FROM_HEIGHT:
         return ""
-    root = e.get("trace_root")
-    if (not isinstance(root, str) or len(root) != 64 or type(e.get("trace_len")) is not int
-            or e["trace_len"] < 1):
-        return "the job commits to no logit trace (spot checks need one)"
-    if int(e["tokens_generated"]) > e["trace_len"] or e["trace_len"] > MAX_TRACE_TOKENS:
-        return "more tokens are billed than the trace holds, or the trace is too long to reveal"
+    if kind == "text":
+        root = e.get("trace_root")
+        if (not isinstance(root, str) or len(root) != 64 or type(e.get("trace_len")) is not int
+                or e["trace_len"] < 1):
+            return "the job commits to no logit trace (spot checks need one)"
+        if int(e["tokens_generated"]) > e["trace_len"] or e["trace_len"] > MAX_TRACE_TOKENS:
+            return "more tokens are billed than the trace holds, or the trace is too long to reveal"
     if not valid_job_id(e["job_id"]):
         return "the job id has characters a miner couldn't look it up by"
     # Penalties fall on the payout address, so it must have agreed to this miner key.
@@ -1810,7 +1817,9 @@ def submit_work(body: SubmitWorkRequest) -> dict[str, Any]:
             coinbase_atoms=reward_atoms(height),
             timestamp=time.time(),
         )
-        check = validator.validate(template, a)
+        # Not recorded as seen: that set is for jobs in blocks. The pool check
+        # below refuses the same job twice while it waits.
+        check = validator.validate(template, a, record=False)
         if not check.valid:
             raise HTTPException(400, {"errors": check.errors})
         if any(e["job_id"] == c.job_id for e in _pending_work):
@@ -2386,6 +2395,9 @@ def _sealer_plan_locked(height: int, prev: dict[str, Any], t: int) -> dict[str, 
     return None
 
 
+_sealer_blocked_logged: set[str] = set()
+
+
 def _sealer_fields_locked(key: Any, auths: dict[str, tuple[str, str]], address: str, rank: int,
                           height: int, prev_seed: str) -> dict[str, Any] | None:
     """This node's sealer fields for `address` at `height`, or None if it can't
@@ -2396,6 +2408,11 @@ def _sealer_fields_locked(key: Any, auths: dict[str, tuple[str, str]], address: 
     reg, reveal = None, ""
     if not ours:
         if st is not None and st.due(height) and height < st.reg_height + SEAL_ROTATE_AFTER_BLOCKS:
+            if address not in _sealer_blocked_logged:  # once: otherwise a stalled sealer is silent
+                _sealer_blocked_logged.add(address)
+                print(f"[chain] can't seal for {address} yet: another sealer key's registration is live "
+                      f"(from block {st.reg_height}). Use that key here, or wait until block "
+                      f"{st.reg_height + SEAL_ROTATE_AFTER_BLOCKS} to register this one")
             return None
         epoch = st.epoch + 1 if st is not None else 0
         auth_pub, auth_sig = auths[address]

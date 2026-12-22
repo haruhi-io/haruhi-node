@@ -128,6 +128,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from chain.sealers import SealerBook, draw_seed
+from proto.chat import embed_units
 from proto.draw import weighted_rank
 from proto.schemas import canonical_job_params, job_accepted, job_inner_commitment
 from proto.signing import reveal_signed_ok
@@ -592,11 +593,16 @@ def verify_proof(entry: dict[str, Any], committee: Committee | None) -> str:
             return "bad miner signature"
         # Fail closed: a kind with no rules here is refused, so adding one to
         # ACCEPTED_JOB_KINDS can't arrive without its own unit cap.
-        if entry["job_kind"] != "text":
-            return f"no work rules for job kind {entry['job_kind']!r}"
         units, tokens = int(entry["work_units"]), int(entry["tokens_generated"])
-        if units > max(1, tokens) * MAX_WORK_WEIGHT:
-            return f"{units} work units from {tokens} signed tokens"
+        if entry["job_kind"] == "text":
+            if units > max(1, tokens) * MAX_WORK_WEIGHT:
+                return f"{units} work units from {tokens} signed tokens"
+        elif entry["job_kind"] == "embed":
+            # Embedding tokens count EMBED_TOKENS_PER_UNIT to a unit (docs/BUILDERS.md).
+            if tokens < 1 or units > embed_units(tokens) * MAX_WORK_WEIGHT:
+                return f"{units} work units from {tokens} embedded tokens"
+        else:
+            return f"no work rules for job kind {entry['job_kind']!r}"
         if committee is None:
             return f"no committee can be drawn at height {entry.get('seed_height')}"
         votes = entry.get("votes") or []

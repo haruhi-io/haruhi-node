@@ -11,7 +11,7 @@ from fastapi import HTTPException
 
 from chain import node as chain_node
 from miner.worker import MinerWorker
-from proto.schemas import InferenceJob, JobResult, job_inner_commitment, work_root_of
+from proto.schemas import InferenceJob, JobResult, job_inner_commitment, prompt_from_messages, work_root_of
 from proto.signing import result_message
 from shard.transport import NodeIdentity
 from validator.judge import JudgeValidator
@@ -89,11 +89,11 @@ class MinerAndJudgeTests(unittest.TestCase):
     def test_miner_refuses_a_non_text_job(self) -> None:
         miner = MinerWorker(model_id="pouw-mock", model_path="", require_gguf=False)
         job = InferenceJob(model_id="pouw-mock", prompt="user: hi", job_kind="image")
-        with self.assertRaisesRegex(ValueError, "only runs text jobs"):
+        with self.assertRaisesRegex(ValueError, "doesn't run this job"):
             miner.run_job(job)
         pictured = InferenceJob(model_id="pouw-mock", prompt="user: hi",
                                 params={"image_sha256": "ab" * 32})
-        with self.assertRaisesRegex(ValueError, "only runs text jobs"):
+        with self.assertRaisesRegex(ValueError, "doesn't run this job"):
             miner.run_job(pictured)
 
     def test_judge_does_not_accept_a_non_text_job(self) -> None:
@@ -127,27 +127,28 @@ class WalletKindTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
             s = WalletStore(Path(d) / "w.json")
             me, miner = s.create("me").address, s.create("miner").address
-        job = InferenceJob(job_id="j1", model_id="pouw-cpu-8b", prompt="user: hi",
+        hi = prompt_from_messages([{"role": "user", "content": "hi"}])
+        job = InferenceJob(job_id="j1", model_id="pouw-cpu-8b", prompt=hi,
                            temperature=0.7, max_tokens=64, job_kind="image")
         prepared = {
             "job_id": "j1",
             "job": {"job_id": "j1", "job_kind": "image", "model_id": "pouw-cpu-8b",
-                    "prompt": "user: hi", "temperature": 0.7, "max_tokens": 64},
+                    "prompt": hi, "temperature": 0.7, "max_tokens": 64},
             "job_commitment": job.commitment(),
             "payment": {"from_address": me, "to_address": miner, "atoms": 600, "fee_atoms": 400,
                         "nonce": 3, "job_commitment": job.commitment()},
         }
-        with self.assertRaisesRegex(SelfPayRefused, "only accepts text jobs"):
+        with self.assertRaisesRegex(SelfPayRefused, "is a 'image' job"):
             check_request(prepared, address=me, messages=[{"role": "user", "content": "hi"}],
                           model="pouw-cpu-8b", max_tokens=64, temperature=0.7, max_atoms=1000)
 
-        pictured = InferenceJob(job_id="j1", model_id="pouw-cpu-8b", prompt="user: hi",
+        pictured = InferenceJob(job_id="j1", model_id="pouw-cpu-8b", prompt=hi,
                                 temperature=0.7, max_tokens=64, params={"image_sha256": "ab" * 32})
         prepared["job"]["job_kind"] = "text"
         prepared["job"]["params"] = {"image_sha256": "ab" * 32}
         prepared["job_commitment"] = pictured.commitment()
         prepared["payment"]["job_commitment"] = pictured.commitment()
-        with self.assertRaisesRegex(SelfPayRefused, "only accepts text jobs"):
+        with self.assertRaisesRegex(SelfPayRefused, "only accepts text and embed jobs with no params"):
             check_request(prepared, address=me, messages=[{"role": "user", "content": "hi"}],
                           model="pouw-cpu-8b", max_tokens=64, temperature=0.7, max_atoms=1000)
 

@@ -31,6 +31,9 @@ from wallet.selfpay import SelfPayRefused, check_request, rank_miners
 
 from test_block_rate import tip_time, work
 from test_selfpay import INTERVAL, REGISTRY, InProcessChain, _ChainEnv
+from proto.schemas import prompt_from_messages
+
+HI_PROMPT = prompt_from_messages([{"role": "user", "content": "hi"}])
 
 BOND = 100_000_000  # 1 HRH in these tests
 GOOD = "Proof of useful work pays miners for running the models that people actually ask for."
@@ -206,9 +209,9 @@ class QuorumTests(EconEnv):
         self.assertNotEqual(chain_node._check_signed_entry(entry, 4), "")
 
     def test_wallet_refuses_a_seed_that_is_not_the_tip(self) -> None:
-        job = InferenceJob(job_id="f" * 32, model_id="m", prompt="user: hi", max_tokens=8, seed_height=3)
+        job = InferenceJob(job_id="f" * 32, model_id="m", prompt=HI_PROMPT, max_tokens=8, seed_height=3)
         prepared = {"job_id": job.job_id, "job_commitment": job.commitment(),
-                    "job": {"job_id": job.job_id, "model_id": "m", "prompt": "user: hi",
+                    "job": {"job_id": job.job_id, "model_id": "m", "prompt": HI_PROMPT,
                             "temperature": 0.7, "max_tokens": 8, "seed_height": 3},
                     "payment": {"from_address": self.payer, "to_address": self.miner, "atoms": 5,
                                 "fee_atoms": 5, "nonce": 0, "job_commitment": job.commitment()}}

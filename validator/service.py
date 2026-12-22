@@ -30,7 +30,28 @@ def _load_judge() -> JudgeValidator:
     if label not in {a.label for a in store.accounts}:
         acct = store.create(label)
         print(f"[validator] created validator key {acct.address} in {path}")
-    return JudgeValidator(keypair=store.keypair(label))
+    return JudgeValidator(keypair=store.keypair(label), embedder=_load_embedder())
+
+
+def _load_embedder():
+    """EMBED_MODEL_PATH (with EMBED_MODEL_ID, default nomic-embed-text-v1.5):
+    an embedding model to recompute embedding answers with (docs/BUILDERS.md).
+    Without it, embedding answers are only checked for their shape."""
+    path = os.getenv("EMBED_MODEL_PATH", "")
+    if not path:
+        return None
+    from miner.worker import MinerWorker
+
+    worker = MinerWorker(model_path=path, model_id=os.getenv("EMBED_MODEL_ID", "nomic-embed-text-v1.5"))
+    if worker.job_kind != "embed" or worker.backend != "llama":
+        print(f"[validator] EMBED_MODEL_PATH {path} isn't a loadable embedding model; not recomputing")
+        return None
+    if not worker._holds_exact_model(worker.model_id):
+        print(f"[validator] EMBED_MODEL_PATH {path} isn't the build the registry pins for {worker.model_id}; "
+              "not recomputing")
+        return None
+    print(f"[validator] recomputing embedding answers with {worker.model_id}")
+    return worker.embed_vectors
 
 
 judge = _load_judge()

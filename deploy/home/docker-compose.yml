@@ -271,6 +271,27 @@ services:
     depends_on: [gateway]
     profiles: ["jobgen"]  # on via COMPOSE_PROFILES=miner,jobgen in .env
 
+  # Testnet faucet (docs/BUILDERS.md "Phase 5"): test coins from its own wallet,
+  # once a day per address and IP, behind a proof-of-work. It prints its address
+  # on first start; fund it by sending it coins. Nothing refills it on its own.
+  faucet:
+    <<: *node
+    command: ["python", "-m", "faucet.app"]
+    environment:
+      HARUHI_PASSPHRASE_FILE: ${HARUHI_PASSPHRASE_FILE:-}
+      NETWORK: ${NETWORK:-testnet}
+      CHAIN_URL: http://chain:8332
+      FAUCET_WALLET: /data/wallet.json
+      FAUCET_STATE: /data/faucet.db
+      FAUCET_AMOUNT_COINS: ${FAUCET_AMOUNT_COINS:-20}
+      FAUCET_DAILY_COINS: ${FAUCET_DAILY_COINS:-1000}
+      FAUCET_POW_BITS: ${FAUCET_POW_BITS:-18}
+      FAUCET_SECRET: ${FAUCET_SECRET:-}   # signs challenges; set it so a restart keeps them valid
+      FAUCET_IP_HEADER: X-Haruhi-Client-IP   # set by routes.caddy from the IP Caddy trusts
+    volumes: [faucet-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
+    depends_on: [chain]
+    profiles: ["faucet"]  # on via COMPOSE_PROFILES=...,faucet in .env
+
   # Frontier retirement tracker, always on so its
   # 30-day history has no gaps. Stdlib only: a plain Python image runs the one
   # script. It reads the public gateway(s) like any outsider would. Page on the
@@ -315,6 +336,7 @@ volumes:
   validator3-data:
   gateway-data:
   jobgen-data:
+  faucet-data:
   miner-data:
   tracker-data:
   miner8b-data:

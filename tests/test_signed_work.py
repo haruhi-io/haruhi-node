@@ -35,6 +35,9 @@ from wallet.selfpay import check_request, sign_request, verify_answer
 
 from test_block_rate import tip_time
 from test_selfpay import INTERVAL, REGISTRY, InProcessChain, _ChainEnv, hold
+from proto.schemas import prompt_from_messages
+
+HI_PROMPT = prompt_from_messages([{"role": "user", "content": "hi"}])
 
 
 class CommitteeDrawTests(unittest.TestCase):
@@ -239,7 +242,7 @@ class SealedPromptTests(SignedWorkTests):
         from wallet.selfpay import sealed_fields
         prepared = self.client.post("/v1/jobs", json={
             "payer_address": self.payer, "model": "pouw-mock", "max_tokens": 50,
-            "prompt_sha256": prompt_sha256("user: " + self.messages[0]["content"])}).json()
+            "prompt_sha256": prompt_sha256(prompt_from_messages(self.messages))}).json()
         if tamper:
             tamper(prepared)
         pay = check_request(prepared, address=self.payer, messages=self.messages, model="pouw-mock",
@@ -510,9 +513,9 @@ class WalletJobIdTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
             s = WalletStore(Path(d) / "w.json")
             me, miner = s.create("me").address, s.create("m").address
-        job = InferenceJob(job_id="f" * 32, model_id="m", prompt="user: hi", max_tokens=8)
+        job = InferenceJob(job_id="f" * 32, model_id="m", prompt=HI_PROMPT, max_tokens=8)
         prepared = {"job_id": job.job_id, "job_commitment": job.commitment(),
-                    "job": {"job_id": job.job_id, "model_id": "m", "prompt": "user: hi",
+                    "job": {"job_id": job.job_id, "model_id": "m", "prompt": HI_PROMPT,
                             "temperature": 0.7, "max_tokens": 8},
                     "payment": {"from_address": me, "to_address": miner, "atoms": 5, "fee_atoms": 5,
                                 "nonce": 0, "job_commitment": job.commitment()}}

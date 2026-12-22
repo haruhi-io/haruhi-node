@@ -38,9 +38,9 @@ from typing import Any
 
 import httpx
 
+from proto.chat import ChatError, decode_output, job_prompt, parse_chat, read_tool_output
 from proto.schemas import (
     DEFAULT_JOB_KIND, ChatMessage, InferenceJob, JobResult, canonical_job_params, job_accepted,
-    prompt_from_messages,
 )
 from proto.signing import miner_id_of, result_message, validator_address, verify, vote_message
 from proto.units import hrh
@@ -55,11 +55,27 @@ class SelfPayRefused(ValueError):
     """The gateway's payment request doesn't match what was asked for; nothing was signed."""
 
 
+def _kind(embed_input: Any) -> str:
+    return "embed" if embed_input is not None else DEFAULT_JOB_KIND
+
+
+def wanted_prompt(messages: Any = None, *, tools: Any = None, tool_choice: Any = None,
+                  response_format: Any = None, embed_input: Any = None) -> str:
+    """The prompt this wallet asks for (proto/chat.py), built the way the
+    gateway and miner build it. SelfPayRefused if it can't be a job."""
+    msgs = [m.model_dump(exclude_none=True) if isinstance(m, ChatMessage) else m for m in messages or []]
+    try:
+        return job_prompt(_kind(embed_input), messages=msgs, tools=tools, tool_choice=tool_choice,
+                          response_format=response_format, embed_input=embed_input)
+    except ChatError as exc:
+        raise SelfPayRefused(f"not sending: {exc}") from exc
+
+
 def check_request(
     prepared: dict[str, Any],
     *,
     address: str,
-    messages: list[dict[str, str]] | list[ChatMessage],
+    messages: list[dict[str, str]] | list[ChatMessage] | None = None,
     model: str | None,
     max_tokens: int,
     temperature: float,
@@ -67,15 +83,22 @@ def check_request(
     job_id: str | None = None,
     tip_height: int | None = None,
     miner_address: str | None = None,
+    tools: Any = None,
+    tool_choice: Any = None,
+    response_format: Any = None,
+    embed_input: Any = None,
 ) -> dict[str, Any]:
     """Return the payment request if it is safe to sign, else raise SelfPayRefused.
+    `tools`, `tool_choice`, `response_format`: as sent (chat jobs);
+    `embed_input`: the texts of an embedding job, which then has no messages.
     `job_id`: the id this wallet chose in `prepare` (it seeds the validator draw).
     `tip_height`: the chain tip this wallet read and sent as the job's seed
     block; the job must use exactly it. `miner_address`: the miner this
     wallet chose."""
     pay = prepared.get("payment") or {}
     job = prepared.get("job") or {}
-    msgs = [m if isinstance(m, ChatMessage) else ChatMessage(**m) for m in messages]
+    want = wanted_prompt(messages, tools=tools, tool_choice=tool_choice, response_format=response_format,
+                         embed_input=embed_input)
 
     def refuse(why: str) -> None:
         raise SelfPayRefused(f"not signing: {why}")
@@ -94,14 +117,14 @@ def check_request(
     if sealed:
         from proto.sealing import enc_key_ok, prompt_sha256
 
-        if job["prompt_sha256"] != prompt_sha256(prompt_from_messages(msgs)):
-            refuse("the job's prompt hash is not your messages'")
+        if job["prompt_sha256"] != prompt_sha256(want):
+            refuse("the job's prompt hash is not your request's")
         keys = prepared.get("miner_keys") or {}
         if miner_id_of(keys.get("node_pubkey", "")) != prepared.get("miner_id") or not enc_key_ok(
                 keys.get("node_pubkey", ""), keys.get("enc_pubkey", ""), keys.get("enc_sig", "")):
             refuse("the miner's encryption key isn't signed by that miner")
-    elif job.get("prompt") != prompt_from_messages(msgs):
-        refuse("the job's prompt is not the messages you sent")
+    elif job.get("prompt") != want:
+        refuse("the job's prompt is not the request you sent")
     if int(job.get("max_tokens", -1)) != int(max_tokens):
         refuse(f"the job allows {job.get('max_tokens')} tokens; you asked for {max_tokens}")
     if float(job.get("temperature", -1)) != float(temperature):
@@ -113,12 +136,14 @@ def check_request(
     if job_id is not None and job.get("job_id") != job_id:
         refuse("the gateway replaced the job id this wallet chose")
     kind = job.get("job_kind", "text")
+    if kind != _kind(embed_input):
+        refuse(f"the job is a {kind!r} job; you asked for {_kind(embed_input)!r}")
     try:
         kind_params = canonical_job_params(job.get("params", {}))
     except (TypeError, ValueError) as exc:
         refuse(str(exc))
     if not job_accepted(kind, kind_params):
-        refuse(f"this network only accepts text jobs, not {kind!r}")
+        refuse(f"this network only accepts text and embed jobs with no params, not {kind!r} with {kind_params}")
     commitment = InferenceJob(
         job_id=job["job_id"],
         job_kind=kind,
@@ -170,9 +195,15 @@ def verify_answer(completion: dict[str, Any], job_commitment: str, chain_url: st
         problems.append("the validators were drawn from a different block than the job named")
     if bind_seed(str(p.get("job_inner", "")), int(p["seed_height"])) != p["job_commitment"]:
         problems.append("the job commitment does not name the proof's seed block")
-    text = completion["choices"][0]["message"]["content"]
+    # The signed text: for a tool job the message was decoded from it.
+    message = (completion.get("choices") or [{}])[0].get("message") or {}
+    text = completion["pouw"].get("output_text")
+    if text is None:
+        text = message.get("content") or ""
     if JobResult.hash_output(text) != p["output_hash"]:
         problems.append("the answer text is not what the miner signed")
+    elif job_kind == "text" and not message_matches(message, text):
+        problems.append("the answer text is not what the miner signed (the message shown differs from it)")
     if p["job_commitment"] != job_commitment:
         problems.append("the proof is for a different job")
     if p.get("job_kind", job_kind) != job_kind:
@@ -227,6 +258,21 @@ def verify_answer(completion: dict[str, Any], job_commitment: str, chain_url: st
     return problems
 
 
+def message_matches(message: dict[str, Any], signed: str) -> bool:
+    """Whether a chat answer's message says what the signed text says: the
+    text itself, or for a tool job what it decodes to (proto/chat.py)."""
+    if message.get("content") == signed and not message.get("tool_calls"):
+        return True  # as signed (a tool job passed on undecoded: the gateway couldn't read a sealed prompt)
+    doc = read_tool_output(signed)
+    if doc is None:
+        return False
+    content, calls = doc
+    shown = [(c.get("id"), (c.get("function") or {}).get("name"), (c.get("function") or {}).get("arguments"))
+             for c in message.get("tool_calls") or []]
+    return ((message.get("content") or "") == content
+            and shown == [(c.get("id"), c.get("name"), c.get("arguments")) for c in calls])
+
+
 class GatewayError(RuntimeError):
     def __init__(self, status: int, body: Any) -> None:
         detail = body.get("detail", body) if isinstance(body, dict) else body
@@ -251,7 +297,7 @@ def prepare(
     gateway: str,
     *,
     address: str,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, str]] | None = None,
     model: str | None = None,
     max_tokens: int = 256,
     temperature: float = 0.7,
@@ -263,6 +309,10 @@ def prepare(
     miner_address: str = "",
     seed_height: int | None = None,
     accept_terms: str = "",
+    tools: Any = None,
+    tool_choice: Any = None,
+    response_format: Any = None,
+    embed_input: Any = None,
 ) -> dict[str, Any]:
     """Step 1: ask the gateway for a job and the payment it needs. With
     `seal`, the gateway gets only the prompt's hash (proto/sealing.py).
@@ -283,13 +333,21 @@ def prepare(
         payload["accept_terms"] = accept_terms
     if seed_height is not None:
         payload["seed_height"] = seed_height  # the tip we read: no choice of draw left to the gateway
+    want = wanted_prompt(messages, tools=tools, tool_choice=tool_choice, response_format=response_format,
+                         embed_input=embed_input)
+    payload["job_kind"] = _kind(embed_input)
     if seal:
         from proto.sealing import prompt_sha256
 
-        msgs = [m if isinstance(m, ChatMessage) else ChatMessage(**m) for m in messages]
-        payload["prompt_sha256"] = prompt_sha256(prompt_from_messages(msgs))
+        payload["prompt_sha256"] = prompt_sha256(want)
+    elif embed_input is not None:
+        payload["input"] = embed_input
     else:
-        payload["messages"] = messages
+        payload["messages"] = [m.model_dump(exclude_none=True) if isinstance(m, ChatMessage) else m
+                               for m in messages]
+        for key, value in (("tools", tools), ("tool_choice", tool_choice), ("response_format", response_format)):
+            if value is not None:
+                payload[key] = value
     if model:
         payload["model"] = model
     if max_atoms is not None:
@@ -305,12 +363,13 @@ def prepare(
             client.close()
 
 
-def sealed_fields(prepared: dict[str, Any], messages: list[dict[str, str]]) -> dict[str, str]:
-    """The prompt encrypted for the chosen miner (after check_request passed)."""
+def sealed_fields(prepared: dict[str, Any], messages: list[dict[str, str]] | None = None,
+                  **request: Any) -> dict[str, str]:
+    """The prompt encrypted for the chosen miner (after check_request passed).
+    `request`: tools, tool_choice, response_format or embed_input, as sent."""
     from proto.sealing import encrypt_prompt, seal
 
-    msgs = [m if isinstance(m, ChatMessage) else ChatMessage(**m) for m in messages]
-    ct, k = encrypt_prompt(prompt_from_messages(msgs))
+    ct, k = encrypt_prompt(wanted_prompt(messages, **request))
     return {"sealed_prompt": ct, "prompt_key": seal(prepared["miner_keys"]["enc_pubkey"], k)}
 
 
@@ -458,7 +517,7 @@ def pay_and_run(
     *,
     keypair: Keypair,
     address: str,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, str]] | None = None,
     max_atoms: int,
     model: str | None = None,
     max_tokens: int = 256,
@@ -473,6 +532,10 @@ def pay_and_run(
     miner_address: str = "",
     accept_terms: str = "",
     on_text=None,
+    tools: Any = None,
+    tool_choice: Any = None,
+    response_format: Any = None,
+    embed_input: Any = None,
 ) -> dict[str, Any]:
     """Prepare, check, sign, run, verify. `gateway` may be a list: the first
     that takes the job is used (no single gateway can lock you out).
@@ -487,6 +550,9 @@ def pay_and_run(
     proof is checked only once it is complete."""
     import uuid
 
+    request = {"tools": tools, "tool_choice": tool_choice, "response_format": response_format,
+               "embed_input": embed_input}
+    want = wanted_prompt(messages, **request)  # refuses before anything is sent
     gateways = [gateway] if isinstance(gateway, str) else list(gateway)
     pick_miner = seal if pick_miner is None else pick_miner
     own = client is None
@@ -517,7 +583,7 @@ def pay_and_run(
                         gw, address=address, messages=messages, model=model, max_tokens=max_tokens,
                         temperature=temperature, max_atoms=max_atoms, priority_atoms=priority_atoms,
                         client=client, seal=seal, job_id=job_id, miner_address=miner, seed_height=tip,
-                        accept_terms=accept_terms,
+                        accept_terms=accept_terms, **request,
                     )
                     gateway = gw
                     break
@@ -537,24 +603,29 @@ def pay_and_run(
         else:
             pay = check_request(prepared, address=address, messages=messages, model=model,
                                 max_tokens=max_tokens, temperature=temperature, max_atoms=max_atoms,
-                                job_id=job_id, tip_height=tip, miner_address=miner or None)
+                                job_id=job_id, tip_height=tip, miner_address=miner or None, **request)
             if confirm is not None and not confirm(prepared):
                 raise SelfPayRefused("not signing: cancelled")
             tx = sign_request(pay, keypair)
         out = run(gateway, prepared["job_id"], tx, client=client,
-                  sealed=sealed_fields(prepared, messages) if seal else None, on_text=on_text)
+                  sealed=sealed_fields(prepared, messages, **request) if seal else None, on_text=on_text)
         problems = verify_answer(out, prepared["job_commitment"], chain_url, client,
-                                 seed_height=prepared["job"].get("seed_height"))
+                                 seed_height=prepared["job"].get("seed_height"), job_kind=_kind(embed_input))
+        signed = (out.get("pouw") or {}).get("output_text")
+        if signed is None:
+            signed = ((out.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        if embed_input is None and out.get("choices"):
+            # Decoded from our own request, so a sealed tool job reads the same.
+            out["choices"][0].update(decode_output(signed, parse_chat(want)))
         pouw = out.setdefault("pouw", {})
         pouw["verified"] = {"ok": not problems, "problems": problems}
         if pick_miner:
             pouw["miner_choice"] = {"by": "wallet", "address": miner, "rank": choices.index(miner) + 1,
                                     "skipped": choices[: choices.index(miner)]}
-        msgs = [m if isinstance(m, ChatMessage) else ChatMessage(**m) for m in messages]
         pouw["record"] = {
             "gateway": gateway,
-            "job": {**prepared["job"], "prompt": prompt_from_messages(msgs)},
-            "output_text": out["choices"][0]["message"]["content"],
+            "job": {**prepared["job"], "prompt": want},
+            "output_text": signed,
             "proof": pouw.get("proof"),
             "miner_id": pouw.get("miner_id", ""),
         }

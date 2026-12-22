@@ -14,7 +14,7 @@ from gateway.chain_client import ChainClient
 from gateway.payer import PaymentError
 from ledger.rewards import RewardLedger
 from miner.worker import MinerBusyError, MinerWorker
-from proto.schemas import Attestation, InferenceJob, JobResult, ValidatorVote, job_accepted
+from proto.schemas import Attestation, InferenceJob, JobResult, ValidatorVote, billable_units, job_accepted
 
 VOTE_WAIT_S = float(os.getenv("VOTE_TIMEOUT_S", "30"))
 SPOT_WAIT_S = float(os.getenv("SPOT_TIMEOUT_S", "300"))
@@ -138,7 +138,8 @@ class Orchestrator:
         # Output tokens, capped by what the job allowed (the miner cannot
         # inflate its share), times the model's weight from the registry:
         # a bigger model's token costs and earns more.
-        work_units = max(1, min(int(result.tokens_generated), int(job.max_tokens))) * max(1, int(job.work_weight))
+        work_units = billable_units(job.job_kind, min(int(result.tokens_generated), int(job.max_tokens)),
+                                    job.work_weight)
         info = {"signed_work": True, "committee": drawn} if drawn else self._committee(job, payout)
         if drawn and payout != payout_hint:
             raise ReceiptError("the miner's payout address isn't the one its committee was drawn for")

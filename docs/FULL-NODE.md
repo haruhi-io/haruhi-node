@@ -137,6 +137,13 @@ docker compose up -d        # add --profile validator to judge as well
   `python -m wallet authorize-sealer --sealer-key <key>`; put the output in
   `SEALER_AUTH`. Never let two nodes seal for one address: two blocks it
   signed at one height get it banned from sealing for a week.
+- **Moving an address to another node.** An address's sealer key can't be
+  replaced while its registration is live and younger than
+  `SEAL_ROTATE_AFTER_BLOCKS` (a day): only the old key can give the reveal
+  that is due. So move the old node's `sealer.json` along with the address
+  (one key may seal for several addresses on several nodes, as long as no
+  address is sealed from two), or wait out the day. A node that can't seal
+  for an address yet says so once in its log.
 - **Validators** (`--profile validator`) run `python -m validator.pull`: every
   key in `VALIDATOR_WALLET` (wallet files in the validator volume,
   comma-separated; `file.json#label` for a key not labelled `validator`) long-polls this gateway and every one in `OTHER_GATEWAYS`,

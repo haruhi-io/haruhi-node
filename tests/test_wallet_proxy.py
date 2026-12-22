@@ -174,7 +174,8 @@ class HTTPLayer(unittest.TestCase):
         self.assertIn("tools", r.json()["error"]["message"])
         self.assertEqual(httpx.post(f"{self.base}/v1/chat/completions", content=b"{", headers={
             **self.auth, "Content-Type": "application/json"}).status_code, 400)
-        self.assertEqual(httpx.post(f"{self.base}/v1/embeddings", json={}, headers=self.auth).status_code, 404)
+        self.assertEqual(httpx.post(f"{self.base}/v1/embeddings", json={}, headers=self.auth).status_code, 400)
+        self.assertEqual(httpx.post(f"{self.base}/v1/images", json={}, headers=self.auth).status_code, 404)
 
 
 if __name__ == "__main__":

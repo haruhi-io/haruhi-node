@@ -284,3 +284,33 @@ class CatchUpBeforeSealingTests(_Env):
         chain_node._syncing.add(SEED)
         chain_node._finish_first_round(0.3)
         self.assertTrue(chain_node._may_seal())
+
+
+class WaitingJobInAPeerBlockTests(_Env):
+    """A job gossiped to this node waits in its pool; the peer that sealed it
+    sends the block. Found in the D1 rehearsal (2026-12-22): taking a job into
+    the pool marked it seen, so the peer's block looked like a replay and the
+    node stopped following at the first block with a gossiped job."""
+
+    def test_the_peer_block_is_taken_and_the_waiting_copy_dropped(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        from haruhi_wallet.store import WalletStore
+        from test_block_rate import INTERVAL, tip_time, work
+
+        with tempfile.TemporaryDirectory() as d:
+            alice = WalletStore(Path(d) / "w.json").create("alice").address
+        chain_node.submit_work(work(alice, job_id="job-1"))
+        block = chain_node.seal_block(now=tip_time() + INTERVAL)
+        with chain_node._chain_lock:  # back to before the block: we never sealed it
+            chain_node._blocks[:] = chain_node._blocks[:-1]
+            chain_node._rebuild_state_locked()
+        chain_node.submit_work(work(alice, job_id="job-1"))  # the same job, gossiped here
+        with chain_node._chain_lock:
+            done = chain_node._extend_locked([block])
+        self.assertTrue(done["synced"])
+        self.assertEqual(chain_node._blocks[-1]["hash"], block["hash"])
+        self.assertFalse(any(e["job_id"] == "job-1" for e in chain_node._pending_work))
+        with self.assertRaises(Exception):
+            chain_node.submit_work(work(alice, job_id="job-1"))  # now it is in a block

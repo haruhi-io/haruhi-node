@@ -227,9 +227,9 @@ Wallet files (`wallet.json`, `validator.json`, the job generator's) and node key
 
 Turn it on for the box (the chain node holds no keys):
 
-1. Make a root-only folder with the passphrase in it: `sudo install -d -m 700 /root/haruhi-secret`, then write the passphrase to `/root/haruhi-secret/passphrase` (mode 600, 8 characters or more, no other content).
+1. Make the passphrase folder inside `/root`, owned by uid 1000, which the services run as in their containers (a file only root can read stops every service at start): `sudo install -d -m 700 -o 1000 -g 1000 /root/haruhi-secret`, write the passphrase to `/root/haruhi-secret/passphrase` (8 characters or more, no other content, no newline), then `chown 1000:1000` and `chmod 400` it. `/root` itself stays root-only, so the folder can't be browsed from the host's own user, and the nightly backup never copies it. **Done on the box 2026-12-23** (a random 32-character passphrase).
 2. In `.env`: `HARUHI_SECRET_DIR=/root/haruhi-secret` and `HARUHI_PASSPHRASE_FILE=/run/haruhi-secret/passphrase`. Every key-holding service mounts the folder read-only at `/run/haruhi-secret` (and so does `refill-jobgen.sh`).
-3. `docker compose up -d`. Node keys are encrypted the first time each service starts. Wallet files are encrypted the next time they are written; to do it at once, run `python -m wallet encrypt --wallet /data/<file> --new-passphrase-file /run/haruhi-secret/passphrase` in each container.
+3. `docker compose up -d`. Node keys are encrypted the first time each service starts (so is the chain's `sealer.json`, a wallet file, once written or encrypted). Wallet files are encrypted the next time they are written; to do it at once, run `python -m wallet encrypt --wallet /data/<file> --new-passphrase-file /run/haruhi-secret/passphrase` in each container.
 
 `python -m wallet encrypt` also changes the passphrase of an encrypted file (the old one from `HARUHI_PASSPHRASE_FILE` or a prompt). The nightly backup holds the encrypted files: keep the passphrase offline next to the seed phrases, or the backup can't be opened. Without the passphrase file, a service stops at start with "is encrypted".
 

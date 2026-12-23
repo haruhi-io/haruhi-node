@@ -50,10 +50,31 @@ What this says:
 - **The checker must replay token by token.** Decoding the whole prefix as one batch is cheaper but is itself off by 0.16 / 0.61 from step-by-step generation.
 - **A heavier quantization of the same model, the hardest cheat to tell apart, is clearly outside.** With the defaults `LOGIT_MEAN_TOLERANCE = 0.4` and `LOGIT_TOLERANCE = 1.5`, all 157 Q2 positions were caught and no honest position was flagged. A genuinely smaller model is much further away.
 
+### Across CPUs and on Qwen3-8B (2026-12-23)
+
+`logit_drift.py --save` on the testnet box (AMD Threadripper PRO 3945WX, Zen 2, AVX2) and `--against` on a second machine (Intel i5-4460, Haswell, AVX2), both in the public miner image (`ghcr.io/haruhi-io/haruhi-miner:testnet`, llama-cpp-python 0.3.36), same pinned GGUFs. Worst position, mean |diff| / largest |diff|:
+
+| Model | Same machine, alone | Box vs the Intel machine, alone | Batched (3 other jobs), worst case |
+|---|---|---|---|
+| TinyLlama 1.1B Q4_K_M (134 positions) | 0 / 0 at 1, 4, 12 threads | **0 / 0, bit-identical** | 0.24 / 0.70, the same on both machines |
+| Qwen3-8B Q4_K_M (144 positions) | 0 / 0 at 4 and 12 threads | **0 / 0, bit-identical** | **0.55 / 2.12**, the same on both machines |
+| nomic-embed-text-v1.5 Q8_0 (15 inputs) | cosine 1.0 in one batch | **identical vectors** | cosine 0.99972 one at a time against one batch (limit `EMBED_MIN_COSINE` 0.99) |
+
+What this says:
+
+- **The CPU adds nothing between these two.** Two vendors and generations give bit-identical logits and vectors: the image's build takes the same AVX2 code path on both. Not covered: CPUs with AVX-512 or AVX-VNNI (llama.cpp may pick other kernels there), ARM, and GPU offload (below).
+- **Batching is what moves the logits, and on Qwen3-8B it breaks the tolerances.** An honest 8B miner with other jobs in its batch (`N_PARALLEL` > 1) differs from a checker by up to 0.55 mean and 2.12 largest, against 0.4 and 1.5. With checks on as they stand, honest batching 8B miners would be voted mismatches. TinyLlama's 0.24 / 0.70, which the tolerances were set from, does not carry over to bigger models.
+- **Embeddings are safe as they stand:** batching moves the cosine by 0.0003, far inside 0.99.
+
+So `SPOT_CHECK_FROM_HEIGHT` stays unset. Before it is set, one of:
+
+1. **Per-model tolerances**, each set above that model's batched drift and checked against a different build of the same model (the Q2_K row above, measured for TinyLlama only). For Qwen3-8B that needs a Qwen3-8B Q2_K/Q3_K run, to see whether a cheaper build still lands outside.
+2. **Traced jobs run alone**: a miner generates a job that may be checked without neighbours in its batch (0 / 0 above), at a throughput cost while it does.
+
 **Not measured yet, do before turning it on:**
 
-- **Across CPUs.** Run `logit_drift.py --save ref.json` on one machine and `--against ref.json` on another (the P620 and a miner with AVX-512, say). The margin between honest (0.19 / 0.72) and the tolerances (0.4 / 1.5) is about 2x; cross-CPU drift has to fit inside it or the tolerances move.
-- **The paid models** (Qwen3-8B, gpt-oss-120b) and their quantizations. Tolerances are global today; they may need to be per model.
+- **CPUs with AVX-512 or AVX-VNNI, and ARM**, with `logit_drift.py --against` a saved trace.
+- **gpt-oss-120b** (one copy on the network; no second machine holds it) and the paid models' other quantizations.
 - **GPU offload.** Not tried. [MINER.md](MINER.md) welcomes GPU miners and says honest GPU output is paid the same. Once checks are on, a GPU miner's logits are compared with tolerances measured on CPUs, so if GPU drift is larger, an honest GPU miner would be voted a mismatch and slashed. Measure `logit_drift.py --against` with a CUDA build (full and partial offload) before `SPOT_CHECK_FROM_HEIGHT`. If GPU drift doesn't fit, widen the tolerances (if a Q2 build is still caught) or make them per backend. Don't turn checks on in a way that locks GPU miners out.
 
 ## Limits

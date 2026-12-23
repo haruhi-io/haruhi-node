@@ -144,11 +144,13 @@ FAUCET_MIN_TOPUP_ATOMS = ATOMS_PER_COIN
 
 
 def faucet_topup_atoms(miner_atoms: int, faucet_atoms: int, *, keep_atoms: int, target_atoms: int,
-                       can_pay: bool) -> int:
+                       can_pay: bool, waiting: bool = False) -> int:
     """Atoms to send the faucet before the generator's share. Never spends the
     reserve, never fills the faucet past its target, and nothing while the
-    generator can't pay for a job (it would stall the chain's own jobs)."""
-    if not can_pay or target_atoms <= 0:
+    generator can't pay for a job (it would stall the chain's own jobs).
+    `waiting`: this wallet has a transfer not yet in a block. It may be the
+    last top-up, which the faucet's balance doesn't show yet, so wait."""
+    if not can_pay or waiting or target_atoms <= 0:
         return 0
     amount = min(miner_atoms - keep_atoms, target_atoms - faucet_atoms)
     return amount if amount >= FAUCET_MIN_TOPUP_ATOMS else 0
@@ -222,7 +224,7 @@ def main() -> None:
         target = int(round(float(os.environ.get("FAUCET_TARGET_COINS") or "500") * ATOMS_PER_COIN))
         have, _ = _account(chain, faucet)
         top = faucet_topup_atoms(spendable - fee, have, keep_atoms=keep_atoms, target_atoms=target,
-                                 can_pay=can_pay)
+                                 can_pay=can_pay, waiting=pending > 0)
         if top > 0:
             tx = build_signed_transfer(keypair=kp, from_address=miner.address, to_address=faucet,
                                        atoms=top, fee_atoms=fee, nonce=nonce, memo="faucet top-up")

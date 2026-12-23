@@ -107,6 +107,11 @@ class FaucetTopUpTests(unittest.TestCase):
         self.assertEqual(self.top(900, 500), 0)
         self.assertEqual(self.top(900, 700), 0)
 
+    def test_waits_while_a_transfer_is_unconfirmed(self) -> None:
+        # The last top-up may still be in the mempool: the faucet's balance doesn't show it.
+        self.assertEqual(faucet_topup_atoms(atoms(900), atoms(436), keep_atoms=atoms(100), target_atoms=atoms(500),
+                                            can_pay=True, waiting=True), 0)
+
     def test_the_generator_comes_first_when_it_cannot_pay(self) -> None:
         self.assertEqual(self.top(900, 0, can_pay=False), 0)
 

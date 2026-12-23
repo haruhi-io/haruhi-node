@@ -55,15 +55,16 @@ class _Env(unittest.TestCase):
     def _forget_identity() -> None:
         chain_node._sealer_id, chain_node._sealer_loaded = None, False
         chain_node._seal_chain_cache.clear()
+        chain_node._sealer_blocked_logged.clear()
 
     def auth(self, label: str, key=None) -> tuple[str, str]:
         key = key or self.key
         acct = self.store.get(label=label)
         return sign_with(self.store.keypair(label), sealer_auth_message(key.public_key_hex, acct.address))
 
-    def seal_for(self, *labels: str, key=None) -> None:
+    def seal_for(self, *labels: str, key=None, previous=None) -> None:
         chain_node.set_sealer_identity(key or self.key, {self.store.get(label=l).address: self.auth(l, key)
-                                                         for l in labels})
+                                                         for l in labels}, previous)
 
     def ranks(self) -> dict[str, int]:
         prev = chain_node._blocks[-1]
@@ -149,6 +150,43 @@ class SealingTests(_Env):
         regs = [b["sealer"]["address"] for b in chain_node._blocks[1:] if b["sealer"]["reg"]]
         self.assertEqual(len(regs), len(set(regs)), "an address registered again after the restart")
         self.assertEqual(self.replays(), 12)
+
+    def _move_to_a_new_key(self, previous):
+        boots = ("boot0", "boot1", "boot2")
+        self.seal_for(*boots)
+        regs: dict[str, int] = {}
+        while len(regs) < 3 or chain_node._blocks[-1]["height"] < max(regs.values()) + sealers.ANCHOR_DELAY_BLOCKS:
+            b = self.seal()  # until every address registered and its reveal is due
+            if b["sealer"]["reg"]:
+                regs[b["sealer"]["address"]] = b["height"]
+            self.assertLess(b["height"], 200)
+        self.store.create("sealer2")
+        new = self.store.keypair("sealer2")
+        self._forget_identity()
+        self.seal_for(*boots, key=new, previous=previous)
+        return new
+
+    def test_a_node_moves_its_addresses_to_a_new_key_at_once(self) -> None:
+        new = self._move_to_a_new_key([self.key])
+        registered = {b["sealer"]["address"]: b["height"] for b in chain_node._blocks[1:] if b["sealer"]["reg"]}
+        due_moves = 0
+        for _ in range(15):
+            b = self.seal()
+            s, h = b["sealer"], b["height"]
+            if s["reg"]:
+                self.assertEqual(s["reg"]["pubkey"], new.public_key_hex)
+                was_due = s["address"] in registered and h >= registered[s["address"]] + sealers.ANCHOR_DELAY_BLOCKS
+                self.assertEqual(bool(s["reveal"]), was_due, "a due registration moves with the old key's reveal")
+                due_moves += was_due
+                registered[s["address"]] = h
+        self.assertGreater(due_moves, 0)
+        self.assertEqual(self.replays(), chain_node._blocks[-1]["height"])
+
+    def test_without_the_old_key_a_move_waits_for_the_rotation_age(self) -> None:
+        self._move_to_a_new_key(None)
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertIsNone(chain_node.seal_block(now=tip_time() + INTERVAL + 10 * BACKOFF))
+        self.assertIn("can't seal for", out.getvalue())
 
     def test_a_lower_rank_waits_its_back_off(self) -> None:
         ranks = self.ranks()

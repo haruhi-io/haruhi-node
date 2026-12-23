@@ -43,6 +43,7 @@ services:
       # blocks one address signed at one height get it banned from sealing.
       SEALER_WALLET: /data/sealer.json
       SEALER_AUTH: ${SEALER_AUTH:-}
+      SEALER_PREVIOUS_WALLET: ${SEALER_PREVIOUS_WALLET:-}  # moving to a new sealer key (FULL-NODE.md)
       HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}"
       CHAIN_ADMIN_KEY: ${CHAIN_ADMIN_KEY:-}
       RPC_PASSWORD: ${RPC_PASSWORD:?set RPC_PASSWORD in .env}

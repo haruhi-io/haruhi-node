@@ -138,13 +138,18 @@ docker compose up -d        # add --profile validator to judge as well
   `python -m wallet authorize-sealer --sealer-key <key>`; put the output in
   `SEALER_AUTH`. Never let two nodes seal for one address: two blocks it
   signed at one height get it banned from sealing for a week.
-- **Moving an address to another node.** An address's sealer key can't be
-  replaced while its registration is live and younger than
-  `SEAL_ROTATE_AFTER_BLOCKS` (a day): only the old key can give the reveal
-  that is due. So move the old node's `sealer.json` along with the address
-  (one key may seal for several addresses on several nodes, as long as no
-  address is sealed from two), or wait out the day. A node that can't seal
-  for an address yet says so once in its log.
+- **Moving an address to another sealer key.** An address's sealer key can't
+  be replaced while its registration is live and younger than
+  `SEAL_ROTATE_AFTER_BLOCKS` (a day), unless the block that registers the new
+  key carries the reveal that is due, which only the old key can give. So
+  when you change keys, or move an address to another node, give the new
+  node the old key as `SEALER_PREVIOUS_WALLET` (a copy of the old
+  `sealer.json`, in the chain volume) and authorise the new key
+  (`SEALER_AUTH`). Each address then moves to the new key the next time it
+  seals, with no wait. Once the log shows every address registered with the
+  new key, remove the setting and the old file. Without the old key the move
+  waits out the day. A node that can't seal for an address yet says so once
+  in its log. Never seal one address from two nodes: that is a double seal.
 - **Validators** (`--profile validator`) run `python -m validator.pull`: every
   key in `VALIDATOR_WALLET` (wallet files in the validator volume,
   comma-separated; `file.json#label` for a key not labelled `validator`) long-polls this gateway and every one in `OTHER_GATEWAYS`,

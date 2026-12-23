@@ -56,6 +56,7 @@ services:
       SEALERS_FROM_HEIGHT: ${SEALERS_FROM_HEIGHT:-1000000000000}
       SEALER_WALLET: /data/sealer.json
       SEALER_AUTH: ${SEALER_AUTH:-}
+      SEALER_PREVIOUS_WALLET: ${SEALER_PREVIOUS_WALLET:-}  # moving to a new sealer key (FULL-NODE.md)
       HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}"
       # Peers (docs/FULL-NODE.md "Peers"): how they reach this node, and where to start.
       PUBLIC_URL: ${PUBLIC_URL:-}

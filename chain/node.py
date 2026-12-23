@@ -2280,22 +2280,31 @@ def _entry_txid(entry: dict[str, Any]) -> str:
 SEALER_WALLET = os.getenv("SEALER_WALLET", "")
 SEALER_LABEL = os.getenv("SEALER_LABEL", "sealer")
 SEALER_AUTH = os.getenv("SEALER_AUTH", "")  # "auth_pubkey:auth_sig,..." one per address
+# The sealer key this node used before (a wallet file holding SEALER_LABEL),
+# while it moves its addresses to SEALER_WALLET's key: the old key gives the
+# reveal that is due, so the new key registers at once instead of after
+# SEAL_ROTATE_AFTER_BLOCKS. Drop it once every address has moved.
+SEALER_PREVIOUS_WALLET = os.getenv("SEALER_PREVIOUS_WALLET", "")
 SEAL_CHAIN_LENGTH = int(os.getenv("SEAL_CHAIN_LENGTH", "100000"))  # reveals per registration
 _sealer_id: tuple[Any, dict[str, tuple[str, str]]] | None = None
 _sealer_loaded = False
+_sealer_previous: list[Any] = []  # older sealer keys, to give the reveal a move needs
 _SEAL_CHAIN_STEP = 1024  # hash-chain values kept: one in this many
 # The highest height this node signed for each address, and which chain that
 # was on (the hash of its block 1), so it never signs two blocks at one height,
 # even after a reorg or a restart: that would be slashed (a double seal).
 # Kept next to the sealer wallet. A guard from another chain (before a reset) is ignored.
 _seal_guard: dict[str, Any] = {"chain": "", "heights": {}}
-_seal_chain_cache: dict[tuple[str, int, int], list[str]] = {}
+_seal_chain_cache: dict[tuple[str, str, int, int], list[str]] = {}
 
 
-def set_sealer_identity(keypair: Any, auths: dict[str, tuple[str, str]] | None = None) -> None:
+def set_sealer_identity(keypair: Any, auths: dict[str, tuple[str, str]] | None = None,
+                        previous: list[Any] | None = None) -> None:
     """Seal with `keypair` for its own address and for each address in `auths`
-    (address -> (auth_pubkey, auth_sig)). Tests and operators' scripts."""
+    (address -> (auth_pubkey, auth_sig)). `previous`: sealer keys used before,
+    whose live registrations `keypair` takes over. Tests and operators' scripts."""
     global _sealer_id, _sealer_loaded
+    _sealer_previous[:] = [k for k in (previous or []) if k.public_key_hex != keypair.public_key_hex]
     from proto.signing import validator_address
 
     table = {validator_address(keypair.public_key_hex): ("", "")}
@@ -2354,7 +2363,14 @@ def _sealer_identity() -> tuple[Any, dict[str, tuple[str, str]]] | None:
             auths[addr] = (pub, sig)
         else:
             print(f"[chain] SEALER_AUTH entry for {addr or '?'} doesn't authorise this sealer key; ignored")
-    set_sealer_identity(kp, auths)
+    previous = []
+    if SEALER_PREVIOUS_WALLET:
+        try:
+            previous = [WalletStore(SEALER_PREVIOUS_WALLET).keypair(SEALER_LABEL)]
+            print(f"[chain] previous sealer key {previous[0].public_key_hex[:16]}…: registrations it holds move to this one")
+        except Exception as exc:  # a missing or unreadable file: seal on, moves wait out the day
+            print(f"[chain] SEALER_PREVIOUS_WALLET unusable ({exc}); moving an address waits for an old registration")
+    set_sealer_identity(kp, auths, previous)
     print(f"[chain] sealer key (for `python -m wallet authorize-sealer --sealer-key`): {kp.public_key_hex}")
     print(f"[chain] sealing for {sorted(_sealer_id[1])}")
     return _sealer_id
@@ -2363,14 +2379,14 @@ def _sealer_identity() -> tuple[Any, dict[str, tuple[str, str]]] | None:
 def _seal_chain_value(key: Any, address: str, epoch: int, n: int, k: int) -> str:
     """SHA256^k(secret) for this key's hash chain at (`address`, `epoch`),
     0 <= k <= n, from checkpoints kept every _SEAL_CHAIN_STEP values."""
-    marks = _seal_chain_cache.get((address, epoch, n))
+    marks = _seal_chain_cache.get((key.public_key_hex, address, epoch, n))
     if marks is None:
         x = chain_secret(key.private_key, address, epoch)
         marks = [x]
         for _ in range(n // _SEAL_CHAIN_STEP):
             x = hash_steps(x, _SEAL_CHAIN_STEP)
             marks.append(x)
-        _seal_chain_cache[(address, epoch, n)] = marks
+        _seal_chain_cache[(key.public_key_hex, address, epoch, n)] = marks
     i = k // _SEAL_CHAIN_STEP
     return hash_steps(marks[i], k - i * _SEAL_CHAIN_STEP)
 
@@ -2408,7 +2424,13 @@ def _sealer_fields_locked(key: Any, auths: dict[str, tuple[str, str]], address: 
             and _seal_chain_value(key, address, st.epoch, st.n, st.n - st.used) == st.target)
     reg, reveal = None, ""
     if not ours:
-        if st is not None and st.due(height) and height < st.reg_height + SEAL_ROTATE_AFTER_BLOCKS:
+        old = next((k for k in _sealer_previous if st is not None and st.pubkey == k.public_key_hex
+                    and st.used < st.n and _seal_chain_value(k, address, st.epoch, st.n, st.n - st.used) == st.target),
+                   None)
+        if old is not None and st.due(height):
+            # Moving from a key this node held: its reveal lets the new key register now.
+            reveal = _seal_chain_value(old, address, st.epoch, st.n, st.n - st.used - 1)
+        elif st is not None and st.due(height) and height < st.reg_height + SEAL_ROTATE_AFTER_BLOCKS:
             if address not in _sealer_blocked_logged:  # once: otherwise a stalled sealer is silent
                 _sealer_blocked_logged.add(address)
                 print(f"[chain] can't seal for {address} yet: another sealer key's registration is live "

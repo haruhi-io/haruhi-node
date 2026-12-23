@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 from wallet.refill import (ATOMS_PER_COIN, atoms_to_move, cheapest_job_atoms,
-                           confirming_payee, generator_can_pay, is_generator_account)
+                           confirming_payee, faucet_topup_atoms, generator_can_pay, is_generator_account)
 
 
 def atoms(coins: float) -> int:
@@ -89,6 +89,30 @@ class CanPayTests(unittest.TestCase):
         self.assertTrue(is_generator_account("jobgen-12"))
         self.assertFalse(is_generator_account("jobgen-miner"))
         self.assertFalse(is_generator_account("miner"))
+
+
+
+class FaucetTopUpTests(unittest.TestCase):
+    def top(self, miner: float, faucet: float, *, can_pay: bool = True, target: float = 500) -> int:
+        return faucet_topup_atoms(atoms(miner), atoms(faucet), keep_atoms=atoms(100), target_atoms=atoms(target),
+                                  can_pay=can_pay)
+
+    def test_fills_up_to_the_target_from_the_surplus(self) -> None:
+        self.assertEqual(self.top(300, 0), atoms(200))      # all over the reserve
+        self.assertEqual(self.top(900, 300), atoms(200))    # only what the target lacks
+
+    def test_never_spends_the_reserve_or_overfills(self) -> None:
+        self.assertEqual(self.top(100, 0), 0)
+        self.assertEqual(self.top(80, 0), 0)
+        self.assertEqual(self.top(900, 500), 0)
+        self.assertEqual(self.top(900, 700), 0)
+
+    def test_the_generator_comes_first_when_it_cannot_pay(self) -> None:
+        self.assertEqual(self.top(900, 0, can_pay=False), 0)
+
+    def test_no_dust_and_no_target(self) -> None:
+        self.assertEqual(self.top(100.5, 0), 0)            # under one coin waits for the next run
+        self.assertEqual(self.top(900, 0, target=0), 0)
 
 
 if __name__ == "__main__":

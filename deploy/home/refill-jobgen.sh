@@ -15,6 +15,9 @@
 #                         if no generator account can pay for a job, and pay
 #                         one short job so that transfer has a block to confirm in.
 #   REFILL_RESERVE_COINS  leave this much behind (default 100)
+#   FAUCET_ADDRESS        the testnet faucet's address (its log prints it). When
+#                         set, a run where the generator can pay first tops the
+#                         faucet up to FAUCET_TARGET_COINS (default 500).
 #   JOBGEN_MAX_TOKENS, JOBGEN_MODEL, JOBGEN_MAX_COINS
 #                         same knobs as the generator, so "can pay" means a
 #                         job it would actually send. Read from .env when unset.
@@ -39,6 +42,8 @@ docker run --rm --network haruhi_default -v haruhi_miner-data:/data \
   -e NETWORK=testnet \
   -e REFILL_MIN_COINS="${REFILL_MIN_COINS:-500}" \
   -e REFILL_RESERVE_COINS="${REFILL_RESERVE_COINS:-100}" \
+  -e FAUCET_ADDRESS="${FAUCET_ADDRESS:-$(setting FAUCET_ADDRESS)}" \
+  -e FAUCET_TARGET_COINS="${FAUCET_TARGET_COINS:-$(setting FAUCET_TARGET_COINS)}" \
   -e JOBGEN_MAX_TOKENS="${JOBGEN_MAX_TOKENS:-$(setting JOBGEN_MAX_TOKENS)}" \
   -e JOBGEN_MODEL="${JOBGEN_MODEL:-$(setting JOBGEN_MODEL)}" \
   -e JOBGEN_MAX_COINS="${JOBGEN_MAX_COINS:-$(setting JOBGEN_MAX_COINS)}" \

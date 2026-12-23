@@ -11,6 +11,12 @@ rules, or the testnet stalls:
   somewhere else. That job is the block. Paying a miner that pays out here
   is refused by the chain.
 
+Then the testnet faucet (FAUCET_ADDRESS, faucet/): on a run where the
+generator can pay, the faucet is first topped up to FAUCET_TARGET_COINS
+(default 500) from the surplus over the reserve, and the generator gets what
+is left. A generator that can't pay always comes first: without its jobs the
+miner wallet never grows, for the faucet either.
+
 `python -m wallet.refill` does the send. The functions below are the decision,
 so tests can check it without a chain.
 """
@@ -133,6 +139,21 @@ def atoms_to_move(miner_atoms: int, *, low_atoms: int, keep_atoms: int,
     return miner_atoms - keep_atoms
 
 
+# Smaller top-ups wait for the next run: each transfer costs a fee and a nonce.
+FAUCET_MIN_TOPUP_ATOMS = ATOMS_PER_COIN
+
+
+def faucet_topup_atoms(miner_atoms: int, faucet_atoms: int, *, keep_atoms: int, target_atoms: int,
+                       can_pay: bool) -> int:
+    """Atoms to send the faucet before the generator's share. Never spends the
+    reserve, never fills the faucet past its target, and nothing while the
+    generator can't pay for a job (it would stall the chain's own jobs)."""
+    if not can_pay or target_atoms <= 0:
+        return 0
+    amount = min(miner_atoms - keep_atoms, target_atoms - faucet_atoms)
+    return amount if amount >= FAUCET_MIN_TOPUP_ATOMS else 0
+
+
 def _coins(atoms: int) -> float:
     return atoms / ATOMS_PER_COIN
 
@@ -193,17 +214,30 @@ def main() -> None:
         need = None
     can_pay = generator_can_pay(balances, need)
     keep_atoms = int(round(keep * ATOMS_PER_COIN))
+    nonce = int(_get(f"{chain}/wallet/nonce/{miner.address}")["next_nonce"])
+    kp = Keypair(miner.private_key_hex, miner.public_key_hex)
+    fee = int(_get(f"{chain}/work/pending").get("min_tx_fee_atoms", 1000))
+    faucet = os.environ.get("FAUCET_ADDRESS", "").strip()
+    if faucet and faucet != miner.address:
+        target = int(round(float(os.environ.get("FAUCET_TARGET_COINS") or "500") * ATOMS_PER_COIN))
+        have, _ = _account(chain, faucet)
+        top = faucet_topup_atoms(spendable - fee, have, keep_atoms=keep_atoms, target_atoms=target,
+                                 can_pay=can_pay)
+        if top > 0:
+            tx = build_signed_transfer(keypair=kp, from_address=miner.address, to_address=faucet,
+                                       atoms=top, fee_atoms=fee, nonce=nonce, memo="faucet top-up")
+            _post(f"{chain}/tx/send", tx.model_dump())
+            print(f"refill-jobgen: topped up the faucet with {_coins(top):.2f} HRH "
+                  f"(it held {_coins(have):.2f}, target {_coins(target):.0f})")
+            spendable -= top + fee
+            nonce += 1
     amount = atoms_to_move(spendable, low_atoms=int(round(low * ATOMS_PER_COIN)),
                            keep_atoms=keep_atoms, can_pay=can_pay)
     coins = _coins(spendable)
     sent = False
+    if amount > 0 and amount + fee > spendable:
+        amount = max(0, spendable - fee)
     if amount > 0:
-        fee = int(_get(f"{chain}/work/pending").get("min_tx_fee_atoms", 1000))
-        if amount + fee > spendable:
-            amount = max(0, spendable - fee)
-    if amount > 0:
-        nonce = int(_get(f"{chain}/wallet/nonce/{miner.address}")["next_nonce"])
-        kp = Keypair(miner.private_key_hex, miner.public_key_hex)
         tx = build_signed_transfer(
             keypair=kp, from_address=miner.address,
             to_address=jobgen.get(label=FUNDING_LABEL).address,

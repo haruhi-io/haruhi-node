@@ -107,7 +107,8 @@ Besides its upstream, a node can keep in step with other nodes:
   off). A job id fits in one block and a nonce is spent once, so a copy that
   arrives twice is refused, never applied twice.
 - `/sync` takes a known peer without the admin key: every block is checked
-  and fork choice decides. Any other URL still needs `CHAIN_ADMIN_KEY`.
+  and fork choice decides. Any other URL, and `/connect`, need `CHAIN_ADMIN_KEY`;
+  with no key set, both are refused.
 - A full sync refuses a peer that claims a height no valid chain can have
   reached yet (blocks are at least `BLOCK_INTERVAL_S` apart), before fetching
   anything else from it.

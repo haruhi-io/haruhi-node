@@ -119,7 +119,8 @@ SIGNED_WORK_FROM_HEIGHT = int(os.getenv("SIGNED_WORK_FROM_HEIGHT", str(10**12)))
 #   is switched on, and from time to time after);
 # * a sync may replace at most MAX_REORG_BLOCKS of this node's own blocks;
 # * blocks dated in the future are refused;
-# * with CHAIN_ADMIN_KEY set, /sync and /connect need it (X-Admin-Key).
+# * /connect, and /sync from a peer this node doesn't know, need CHAIN_ADMIN_KEY
+#   (X-Admin-Key); with no key set they are refused.
 CHECKPOINTS = {
     int(h): x.strip() for h, _, x in
     (p.partition(":") for p in os.getenv("CHECKPOINTS", "").split(",") if p.strip())
@@ -3109,7 +3110,11 @@ def p2p_hello_post(body: HelloRequest, request: Request) -> dict[str, Any]:
 
 
 def _require_admin(x_admin_key: Any) -> None:
-    if CHAIN_ADMIN_KEY and x_admin_key != CHAIN_ADMIN_KEY:
+    # Fails closed: with no key set, nobody gets in. /sync is public for
+    # known peers, so an open default would let anyone point it anywhere.
+    if not CHAIN_ADMIN_KEY:
+        raise HTTPException(403, "CHAIN_ADMIN_KEY is not set: /connect and syncing from an unknown peer are off")
+    if x_admin_key != CHAIN_ADMIN_KEY:
         raise HTTPException(401, "admin key required")
 
 

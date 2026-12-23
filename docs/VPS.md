@@ -74,7 +74,7 @@ Use Debian or Ubuntu on both machines. Copy the repo to the frontier box (withou
    ```sh
    curl https://gateway.haruhi.io/health              # pays_on_chain: true, pull_miners_live: 1
    curl https://gateway.haruhi.io/chain/health        # chain height
-   curl https://gateway.haruhi.io/chain/sync -X POST  # must be 404 "not public"
+   curl https://gateway.haruhi.io/chain/connect -X POST  # must be 404 "not public"
    ```
 
    Look up `gateway.haruhi.io` (`nslookup`). It must resolve to the VPS, never your home IP.
@@ -282,11 +282,13 @@ After mainnet launches, the testnet keeps running as the place where every rule 
 Both layouts use the same routes (`deploy/caddy/routes.caddy`):
 
 - **The gateway**
-- **Chain reads:** `GET /chain/health`, `/chain/blocks`, `/chain/wallet/*`, `/chain/tx/mempool`, `/chain/htlc*`, `/chain/work/pending`
-- **Signed transfers:** `POST /chain/tx/send`
-- **For other gateways:** `POST /chain/work/relay` (only signed, paid work, once signed work is active), `/chain/work/hold` (needs the payer's signed job-bound payment) and `/chain/work/release` (needs the placing gateway's signature). Another operator's gateway points `CHAIN_URL` at its own node started with `UPSTREAM_URL=https://gateway.haruhi.io/chain`: that node verifies every block itself, seals nothing, and forwards its gateway's work here.
+- **Chain reads:** `GET /chain/health`, `/chain/blocks`, `/chain/blocks/after`, `/chain/block/*`, `/chain/tx/*`, `/chain/wallet/*`, `/chain/htlc*`, `/chain/work/pending`, `/chain/work/committee`, `/chain/work/pool`, `/chain/work/judging`, `/chain/work/job/*`, `/chain/consensus`, `/chain/supply`, `/chain/bond/*`
+- **Writes that prove themselves:** `POST /chain/tx/send` and `/chain/bond/send` (signed), `/chain/work/dispute` (carries signed votes), `/chain/work/reveal` (a miner's signed reveal)
+- **For other gateways:** `POST /chain/work/relay` (only signed, paid work, once signed work is active), `/chain/work/hold` (needs the payer's signed job-bound payment) and `/chain/work/release` (needs the placing gateway's signature). Another operator's gateway points `CHAIN_URL` at its own node started with `UPSTREAM_URL=https://gateway.haruhi.io/chain`: that node verifies every block itself and forwards its gateway's work here.
+- **For other sealers:** `POST /chain/blocks/announce` and `/chain/sync`. Both fetch only from peers the node already knows (`SEED_PEERS`, its upstream, peers it reached); any other URL needs the admin key. Every block is checked and fork choice decides.
+- **The testnet faucet:** `/faucet/info`, `/faucet/challenge`, `/faucet/claim`.
 
-The chain's other write endpoints (`/work/submit`, `/sync`, `/connect`, and the HTLC writes) have no authentication yet (`/rpc` checks `RPC_PASSWORD`), and validator votes aren't signed. Anyone who could reach `/work/submit` could mint, and anyone who could reach `/sync` could swap in their own chain.
+The chain's other write endpoints stay private: `/work/submit` (a gateway's own work, before relay checks), `/connect`, `/rpc` (checks `RPC_PASSWORD`) and the HTLC writes.
 
 ## Publishing the miner image
 

@@ -10,16 +10,17 @@ request_body {
 # and for other gateways: /work/relay, which takes only signed,
 # paid work, /work/hold, which needs the payer's signed job-bound payment, and
 # /work/release, which needs the placing gateway's signature), and a peer's
-# /blocks/announce, which only fetches from peers the node already knows. /work/submit,
-# /sync, /connect, /rpc and /htlc/* writes are for the operator only and must
-# never be public.
+# /blocks/announce and /sync, which fetch only from peers the node already knows
+# (any other URL needs the admin key) and check every block. /work/submit,
+# /connect, /rpc and /htlc/* writes are for the operator only and must never be
+# public.
 @chain_read {
 	method GET
 	path /chain/health /chain/blocks /chain/blocks/after /chain/block/* /chain/tx/* /chain/wallet/* /chain/htlc /chain/htlc/* /chain/work/pending /chain/work/committee /chain/work/pool /chain/work/judging /chain/consensus /chain/supply /chain/work/audit_committee /chain/work/job/* /chain/bond/*
 }
 @chain_send {
 	method POST
-	path /chain/tx/send /chain/bond/send /chain/work/dispute /chain/work/reveal /chain/work/relay /chain/work/hold /chain/work/release /chain/blocks/announce
+	path /chain/tx/send /chain/bond/send /chain/work/dispute /chain/work/reveal /chain/work/relay /chain/work/hold /chain/work/release /chain/blocks/announce /chain/sync
 }
 handle @chain_read {
 	uri strip_prefix /chain

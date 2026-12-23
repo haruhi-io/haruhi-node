@@ -191,12 +191,12 @@ class PruneTests(PruneEnv):
                 chain_node._rebuild_state_locked()
 
         restart_at_3()
-        with mock.patch("httpx.Client", Client):
-            self.assertTrue(chain_node.sync_from_peer(chain_node.SyncRequest(peer_url="http://peer"))["synced"])
+        with mock.patch("httpx.Client", Client), mock.patch.object(chain_node, "CHAIN_ADMIN_KEY", "op"):
+            self.assertTrue(chain_node.sync_from_peer(chain_node.SyncRequest(peer_url="http://peer"), "op")["synced"])
             self.assertEqual(self.state(), before)
             restart_at_3()
             self.checkpoint({})
             with self.assertRaises(HTTPException) as cm:
-                chain_node.sync_from_peer(chain_node.SyncRequest(peer_url="http://peer"))
+                chain_node.sync_from_peer(chain_node.SyncRequest(peer_url="http://peer"), "op")
             self.assertIn("pruned the signatures at height 4", cm.exception.detail)
             self.assertEqual(chain_node._blocks[-1]["height"], 3)

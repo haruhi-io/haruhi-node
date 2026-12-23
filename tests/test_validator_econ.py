@@ -502,6 +502,7 @@ class SyncSafetyTests(_ChainEnv):
         self.patches: list = []
         # The forks here carry unsigned work: let fork choice weigh it from height 0.
         self.patch("_fork_work_from", lambda: 0)
+        self.patch("CHAIN_ADMIN_KEY", "op")  # the operator asks for these syncs
 
     def tearDown(self) -> None:
         for p in self.patches:
@@ -549,7 +550,7 @@ class SyncSafetyTests(_ChainEnv):
 
     def sync(self, blocks: list[dict]):
         with self.peer_serving(blocks):
-            return chain_node.sync_from_peer(chain_node.SyncRequest(peer_url="http://peer"), None)
+            return chain_node.sync_from_peer(chain_node.SyncRequest(peer_url="http://peer"), "op")
 
     def test_a_longer_valid_fork_within_the_limit_is_adopted(self) -> None:
         self.grow(3)  # tip 4
@@ -691,6 +692,15 @@ class SyncSafetyTests(_ChainEnv):
         self.assertEqual(client.post("/connect", json={"peer_url": "http://x"}).status_code, 401)
         self.assertEqual(client.post("/sync", json={"peer_url": "http://x"},
                                      headers={"X-Admin-Key": "wrong"}).status_code, 401)
+
+    def test_no_admin_key_means_closed(self) -> None:
+        # /sync is public for known peers: unset must not mean "anyone may point it anywhere".
+        self.patch("CHAIN_ADMIN_KEY", "")
+        client = TestClient(chain_node.app)
+        with mock.patch.object(chain_node, "_sync_from") as s:
+            self.assertEqual(client.post("/sync", json={"peer_url": "http://x"}).status_code, 403)
+            self.assertEqual(client.post("/connect", json={"peer_url": "http://x"}).status_code, 403)
+        s.assert_not_called()
 
 
 if __name__ == "__main__":

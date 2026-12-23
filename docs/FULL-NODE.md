@@ -169,6 +169,36 @@ verifies the chain through your node, while its work still lands in the one
 chain. Guide: [VPS.md](VPS.md); the decisions a gateway operator owns
 (logging, blocking) are in [LOGGING-POLICY.md](LOGGING-POLICY.md).
 
+### A public gateway behind a tunnel
+
+`deploy/node` already runs a gateway behind Caddy. To make it public without
+opening a port, point a tunnel on the same machine at its tunnel listener,
+`127.0.0.1:8091` (`TUNNEL_PORT`). With Cloudflare's `cloudflared`, add to the
+tunnel's `config.yml`, above the catch-all rule:
+
+```yaml
+  - hostname: gateway.example.org
+    service: http://127.0.0.1:8091
+```
+
+then `cloudflared tunnel route dns <tunnel> gateway.example.org` and restart
+cloudflared. The listener:
+
+- takes the visitor's IP from Cloudflare (`CF-Connecting-IP`), so the per-IP
+  limits (`deploy/caddy/ratelimit.caddy`, the same as our gateway's) see each
+  visitor;
+- turns away the places in `deploy/caddy/geoblock.caddy` with 451. Regions
+  such as New York need "Add visitor location headers" on in Cloudflare
+  (Rules > Settings > Managed Transforms); check with
+  `curl https://gateway.example.org/edge/geo`;
+- serves only the public routes (`deploy/caddy/routes.caddy`).
+
+The gateway fetches OFAC's SDN list every day (`SANCTIONS_REFRESH_HOURS`) and
+refuses payers on it. Publish only the tunnel listener: it trusts whoever
+connects to it to name the visitor, which is why compose binds it to loopback.
+The first `docker compose up` builds Caddy with the rate-limit module, which
+takes a few minutes.
+
 ## Tell us
 
 If you run one, tell us (`contact@haruhi.io`) with the network it's on and

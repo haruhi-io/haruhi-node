@@ -16,47 +16,7 @@
 }
 
 :80 {
-	# Per-IP limits. Over the limit: 429 with Retry-After.
-	# Miners poll in a loop (about 3 polls a minute per slot, plus results),
-	# so their zone is wide enough for a household of several miners.
-	# IPv6 is grouped by /64, since one connection gets a whole /64.
-	rate_limit {
-		zone jobs {
-			match {
-				path /v1/jobs /v1/jobs/*
-			}
-			key {client_ip}
-			events 30
-			window 1m
-			ipv6_prefix 64
-		}
-		zone miner {
-			match {
-				path /v1/miner/*
-			}
-			key {client_ip}
-			events 600
-			window 1m
-			ipv6_prefix 64
-		}
-		zone chain {
-			match {
-				path /chain/*
-			}
-			key {client_ip}
-			events 120
-			window 1m
-			ipv6_prefix 64
-		}
-		zone other {
-			match {
-				not path /v1/jobs /v1/jobs/* /v1/miner/* /chain/*
-			}
-			key {client_ip}
-			events 240
-			window 1m
-			ipv6_prefix 64
-		}
-	}
+	# Per-IP limits, shared with deploy/node's tunnel listener.
+	import /etc/caddy/ratelimit.caddy
 	import /etc/caddy/routes.caddy
 }

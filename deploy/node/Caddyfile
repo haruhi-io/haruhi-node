@@ -1,6 +1,28 @@
+# Tunnel listener (:8091): only for a tunnel on this machine, such as
+# cloudflared, that compose publishes on loopback (TUNNEL_PORT). It trusts the
+# tunnel for the visitor's IP (CF-Connecting-IP), so per-IP limits see the
+# visitor, and geo-blocks with Cloudflare's location headers.
+{
+	servers :8091 {
+		trusted_proxies static private_ranges
+		client_ip_headers CF-Connecting-IP
+	}
+}
+
 # Plain HTTP on the address compose publishes; the shared public routes.
 # For HTTPS, replace :80 with your domain and publish 80 and 443 instead.
 :80 {
 	encode gzip
+	import /etc/caddy/routes.caddy
+}
+
+# Public through a tunnel (FULL-NODE.md "A public gateway behind a tunnel").
+:8091 {
+	encode gzip
+	# One visitor IP for the gateway (leftmost X-Forwarded-For), replacing
+	# whatever the visitor sent.
+	request_header X-Forwarded-For {client_ip}
+	import /etc/caddy/ratelimit.caddy
+	import /etc/caddy/geoblock.caddy
 	import /etc/caddy/routes.caddy
 }

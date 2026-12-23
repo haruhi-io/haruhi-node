@@ -18,7 +18,8 @@
 # location headers" managed transform (Rules > Settings > Managed
 # Transforms) for CF-Region-Code; without it only the countries are blocked.
 # haruhi.io blocks the same places in its own server (haruhi.io repo,
-# internal/server/geoblock.go): change both together.
+# internal/server/geoblock.go), and so does deploy/caddy/geoblock.caddy for a
+# gateway behind a tunnel: change all three together.
 # Check what the edge sees with: curl https://DOMAIN/edge/geo
 # IP location is approximate, and anyone determined can hide theirs; never
 # tell blocked visitors how.

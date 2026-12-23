@@ -1,0 +1,45 @@
+# Per-IP rate limits for public traffic, imported inside a site
+# block by deploy/home and deploy/node's tunnel listener. Needs Caddy with the
+# rate_limit module (deploy/home/Dockerfile.caddy), and {client_ip} set right:
+# trust only the proxy in front, or every visitor shares its limit.
+# Miners poll in a loop (about 3 polls a minute per slot, plus results),
+# so their zone is wide enough for a household of several miners.
+# IPv6 is grouped by /64, since one connection gets a whole /64.
+rate_limit {
+	zone jobs {
+		match {
+			path /v1/jobs /v1/jobs/*
+		}
+		key {client_ip}
+		events 30
+		window 1m
+		ipv6_prefix 64
+	}
+	zone miner {
+		match {
+			path /v1/miner/*
+		}
+		key {client_ip}
+		events 600
+		window 1m
+		ipv6_prefix 64
+	}
+	zone chain {
+		match {
+			path /chain/*
+		}
+		key {client_ip}
+		events 120
+		window 1m
+		ipv6_prefix 64
+	}
+	zone other {
+		match {
+			not path /v1/jobs /v1/jobs/* /v1/miner/* /chain/*
+		}
+		key {client_ip}
+		events 240
+		window 1m
+		ipv6_prefix 64
+	}
+}

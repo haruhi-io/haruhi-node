@@ -355,6 +355,7 @@ services:
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ../caddy/routes.caddy:/etc/caddy/routes.caddy:ro
+      - ../caddy/ratelimit.caddy:/etc/caddy/ratelimit.caddy:ro
     depends_on: [gateway, chain]
 
 volumes:

@@ -1,0 +1,33 @@
+# Geo-block ("Answers so far": OFAC and New York) for a site
+# behind Cloudflare: visitors in these places get 451. Same places as
+# deploy/edge/write-caddyfile.sh and haruhi.io's internal/server/geoblock.go:
+# change all three together. Countries come from CF-IPCountry; regions need
+# Cloudflare's "Add visitor location headers" managed transform for
+# CF-Region-Code. Import only where Cloudflare is the only way in (a tunnel to
+# a loopback port): anyone reaching Caddy directly could send these headers.
+# Never tell blocked visitors how to get around it.
+@geo_blocked_country header_regexp CF-IPCountry ^(IR|KP|CU|SY)$
+@geo_blocked_ua {
+	# Crimea, Sevastopol, Donetsk, Luhansk
+	header CF-IPCountry UA
+	header_regexp CF-Region-Code ^(43|40|14|09)$
+}
+@geo_blocked_us {
+	# New York: state licensing, until decentralised
+	header CF-IPCountry US
+	header_regexp CF-Region-Code ^NY$
+}
+handle @geo_blocked_country {
+	respond "This Haruhi gateway is not available in your region." 451
+}
+handle @geo_blocked_ua {
+	respond "This Haruhi gateway is not available in your region." 451
+}
+handle @geo_blocked_us {
+	respond "This Haruhi gateway is not available in your region." 451
+}
+# What location this gateway sees for you (to check the geo-block works).
+@geo_probe path /edge/geo
+handle @geo_probe {
+	respond "country={header.CF-IPCountry} region={header.CF-Region-Code}" 200
+}

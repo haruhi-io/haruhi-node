@@ -68,8 +68,34 @@ What this says:
 
 So `SPOT_CHECK_FROM_HEIGHT` stays unset. Before it is set, one of:
 
-1. **Per-model tolerances**, each set above that model's batched drift and checked against a different build of the same model (the Q2_K row above, measured for TinyLlama only). For Qwen3-8B that needs a Qwen3-8B Q2_K/Q3_K run, to see whether a cheaper build still lands outside.
+1. **Per-model tolerances**, each set above that model's batched drift and checked against a different build of the same model (measured below for Qwen3-8B).
 2. **Traced jobs run alone**: a miner generates a job that may be checked without neighbours in its batch (0 / 0 above), at a throughput cost while it does.
+
+### A cheaper build of Qwen3-8B against per-model tolerances (2026-12-23)
+
+The likeliest cheat on a paid model is a smaller build of it: the same answers' style, less RAM, faster. On the testnet box, unsloth's `Qwen3-8B-Q3_K_M.gguf` (4.1 GB, the Q3 build closest to the pinned Q4_K_M, sha256 `4924cf38…`) generated the answers and a checker holding the pinned Q4_K_M replayed them, alone and batched; the honest cases ran in the same pass (12 threads, 144 positions each, 6 prompts, every second position).
+
+| Case | Mean \|diff\| per position: p5 / median / worst | Largest \|diff\|: p5 / median / worst |
+|---|---|---|
+| Honest Q4, the miner or the checker batched (432 positions) | 0.08 / 0.15 / **0.63** | 0.23 / 0.44 / **2.12** |
+| Q3_K_M miner, Q4 checker, alone | **0.52** / 1.12 / 4.37 | 1.56 / 3.41 / 11.7 |
+| Q3_K_M miner, Q4 checker, batched | **0.52** / 1.12 / 5.15 | 1.64 / 3.43 / 10.5 |
+
+Share of positions over the limits (a position fails if either is over):
+
+| Mean / largest limit | Honest positions failed | Q3_K_M positions caught | A checked all-Q3 job caught (8 positions) |
+|---|---|---|---|
+| 0.4 / 1.5 (today, global) | **9 of 432** | 99-100% | 100% |
+| 0.8 / 2.65 | 0 | 79-81% | 100% |
+| **1.0 / 3.0** | **0** | **67-69%** | **> 99.99%** |
+| 1.26 / 4.24 | 0 | 40-43% | 98-99% |
+
+What this says:
+
+- **For Qwen3-8B, 1.0 / 3.0 fits:** no honest position failed, with 1.6x room over the worst honest mean (0.63) and 1.4x over the worst largest difference (2.12), and two thirds of a Q3 build's positions still fail. The mean is the better separator: honest and Q3 overlap on the largest difference (honest worst 2.12 against Q3 p5 1.56), barely on the mean (0.63 against 0.52 at p5).
+- **A miner faking part of an answer** is caught with `0.05 x (1 - (1 - 0.68 f)^8)` per job at these limits: 2.1% per job at `f` = 10%, 5% at most of an answer, close to the figures under Limits.
+- **Limits are per model, not global.** TinyLlama's 0.4 / 1.5 fits TinyLlama; one global pair either fails honest 8B miners or lets a cheaper TinyLlama through. So the tolerance belongs in the model's registry entry, with the global value as the fallback.
+- Caveats: one honest machine, 432 honest positions, one cheaper build. A Q4 build from another quantizer (same size, different weights) is closer still and was not measured.
 
 **Not measured yet, do before turning it on:**
 

@@ -237,16 +237,19 @@ The prebuilt Windows `llama-cpp-python` from the index above uses AVX-512 instru
 
 The miner makes its key files in `data\miner\` readable only by your Windows account and SYSTEM. Key files from a miner older than 2026-12-19 keep the folder's normal permissions until they are next written, so keep the repository folder inside your own user folder.
 
-## Validating (coming before mainnet)
+## Judge other miners' work
 
-Every answer is checked by a small panel of validators. On this testnet, all of them run on the founder's machine. Before mainnet, validating opens to everyone:
+Every answer is checked by a small panel drawn from the miners themselves. Your miner can be one of them:
 
-- **Who can validate:** any miner with recent work can opt in, using the same program and one setting, by locking a small deposit.
-- **How panels are picked:** a public random draw for each job, so nobody can hand-pick friendly judges.
+- **It judges by default** when its payout key is on your machine (the usual setup). `-e VALIDATE=0` turns it off.
+- **The chain only draws miners with recent work and a deposit** of at least 100 HRH. Without one, your miner is never drawn; it still mines and earns as usual.
+- **Lock the deposit on your dashboard:** the **Judging others' work** card shows your deposit, and **Lock as deposit** locks coins from your payout wallet. From a terminal: `docker exec haruhi-miner python -m wallet bond --wallet /data/wallet.json --label miner --coins 100 --chain https://gateway.haruhi.io/chain` (run `python -m wallet list --wallet /data/wallet.json` for your label).
+- **What you earn:** 5% of each block's reward goes to the judges, split by the votes they cast in it.
+- **What you risk:** signing two different votes on one job loses the whole deposit; approving an answer that a larger audit panel later rejects loses half.
+- **Getting it back:** **Withdraw** starts a waiting period of 10,080 blocks (about 7 days), so a bad vote can still be caught, then the coins return to your wallet.
 - **Limits:** nobody does more than 10% of the judging, and nobody judges their own work.
-- **What you earn and risk:** validators are paid per vote, and lose their deposit if caught voting dishonestly.
 
-**In plain terms: at launch the founder's machine does most of the mining, so it also does most of the judging.** That share is published, and it shrinks as more miners join. Full design: [validators.md](validators.md).
+**In plain terms: today the founder's machines do most of the judging.** While fewer than three miners hold a deposit, three validators of ours fill the panel. That share is published, and it shrinks as more miners join. Full design: [validators.md](validators.md).
 
 ## How it works
 

@@ -125,6 +125,39 @@ class TraceTests(unittest.TestCase):
         self.assertTrue(700 < missed < 1000, missed)
 
 
+class PerModelToleranceTests(unittest.TestCase):
+    """Limits differ per model (docs/spot-checks.md): honest batched Qwen3-8B
+    drifts past TinyLlama's 0.4 / 1.5."""
+
+    def test_a_model_without_its_own_limits_gets_the_global_ones(self) -> None:
+        from proto.trace import LOGIT_MEAN_TOLERANCE, LOGIT_TOLERANCE, model_tolerances
+
+        self.assertEqual(model_tolerances({}), (LOGIT_TOLERANCE, LOGIT_MEAN_TOLERANCE))
+        for bad in (0, -1, "x", None, float("nan"), float("inf")):
+            self.assertEqual(model_tolerances({"logit_tolerance": bad, "logit_mean_tolerance": bad}),
+                             (LOGIT_TOLERANCE, LOGIT_MEAN_TOLERANCE), bad)
+
+    def test_the_registry_sets_the_measured_limits(self) -> None:
+        from miner.worker import registry_flags
+        from proto.trace import model_tolerances
+
+        self.assertEqual(model_tolerances(registry_flags("pouw-cpu-8b")), (3.0, 1.0))
+        self.assertEqual(model_tolerances(registry_flags("tinyllama-1.1b-q4")), (1.5, 0.4))
+
+    def test_the_8b_limits_pass_honest_batched_drift_the_global_ones_refuse(self) -> None:
+        from proto.trace import model_tolerances
+
+        full = toy_logits(PROMPT, [])
+        ids, logits = top_candidates(full)
+        drifted = [x + (0.6 if i % 2 else -0.6) for i, x in enumerate(logits)]  # mean 0.6, like batched 8B
+        self.assertIn("on average", compare_logits(ids, drifted, full))
+        self.assertEqual(compare_logits(ids, drifted, full, *model_tolerances({"logit_tolerance": 3.0,
+                                                                                "logit_mean_tolerance": 1.0})), "")
+        # A cheaper build's typical position (mean 1.1) still fails at the 8B limits.
+        cheap = [x + (1.1 if i % 2 else -1.1) for i, x in enumerate(logits)]
+        self.assertIn("differ", compare_logits(ids, cheap, full, 3.0, 1.0))
+
+
 class ReviewThreeTests(unittest.TestCase):
     """Findings from the third review (2026-11-28)."""
 

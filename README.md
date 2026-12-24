@@ -9,6 +9,7 @@ Haruhi is a CPU-mineable coin where block work is useful LLM inference, not empt
 | Mine on the public testnet | [haruhi-miner](https://github.com/haruhi-io/haruhi-miner), or [docs/JOIN.md](docs/JOIN.md): one `docker run`, no ports to open |
 | Hold and send coins | [haruhi-wallet](https://github.com/haruhi-io/haruhi-wallet) |
 | Keep your own verified copy of the chain | [Run a full node](#run-a-full-node) below |
+| Run a public gateway for the testnet | [Run a public gateway](#run-a-public-gateway) below |
 | Run a whole network of your own | [Run your own network](#run-your-own-network) below |
 
 **Testnet coins are worthless. Experimental software, provided as-is,** with no warranty of any kind. The testnet may break, stop, change or be reset at any time.
@@ -27,19 +28,32 @@ docker compose logs -f chain     # "followed https://gateway.haruhi.io/chain to 
 
 Without Docker, and the full details: [docs/FULL-NODE.md](docs/FULL-NODE.md).
 
+## Run a public gateway
+
+A gateway on your own server, with its own full node and HTTPS: `deploy/gateway/`. It seals nothing and runs no model, so a small VPS with a domain name is enough.
+
+```bash
+cd haruhi-node/deploy/gateway
+python3 ../../scripts/consensus_env.py https://gateway.haruhi.io/chain > consensus.env
+cp .env.example .env     # DOMAIN, and a GATEWAY_ADMIN_KEY
+docker compose up -d
+```
+
+Then tell us its URL (contact@haruhi.io), so validators and miners connect to it: steps, checks and what you decide as its operator are in [docs/FULL-NODE.md](docs/FULL-NODE.md) "Run a public gateway".
+
 ## How connections work today
 
-Everything goes through a gateway, and one node makes the blocks. There are no direct connections between users', miners' and nodes' computers yet.
+Everything goes through a gateway. Blocks are sealed by a ranked set of sealing nodes, and full nodes sync from each other, checking every block. Users and miners connect only to gateways.
 
 | Who | Connects to | Opens a port? |
 |---|---|---|
 | Someone asking a question | A gateway (`POST /v1/jobs`) | No |
 | Miner | Dials out to a gateway and waits for work (`/v1/miner/poll`) | No |
 | Validator in a miner | Same, for judging tasks (`/v1/validator/poll`) | No |
-| Full node | Copies blocks from the sealing node over HTTPS | No |
+| Full node | Copies blocks from its peers over HTTPS | No |
 | Gateway operator | Reachable on 80/443, either on their own IP or behind an edge VPS | Yes |
 
-Anyone can run a gateway: one pointed at your own full node checks the chain itself, and its work still lands in the one chain. More than one block producer, and nodes syncing straight from each other, are the next steps.
+Anyone can run a gateway: one pointed at your own full node checks the chain itself, and its work still lands in the one chain.
 
 ## Run your own network
 

@@ -1,0 +1,17 @@
+# A public gateway reached directly: Caddy gets a certificate for DOMAIN from
+# Let's Encrypt (ports 80 and 443 open, DNS pointing here) and sees each
+# visitor's own IP, so it trusts no forwarding header. Behind Cloudflare's
+# proxy or a tunnel, use deploy/node's tunnel listener instead
+# (FULL-NODE.md "A public gateway behind a tunnel"), or every visitor shares
+# one rate limit.
+{
+	admin off
+}
+
+{$DOMAIN} {
+	encode gzip
+	# One visitor IP for the gateway, replacing whatever the visitor sent.
+	request_header X-Forwarded-For {client_ip}
+	import /etc/caddy/ratelimit.caddy
+	import /etc/caddy/routes.caddy
+}

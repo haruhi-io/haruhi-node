@@ -162,12 +162,81 @@ docker compose up -d        # add --profile validator to judge as well
   which is what `PUBLIC_URL` should say. Miners add the gateway to their
   comma-separated `GATEWAY_URL`.
 
-## Run a gateway on your node
+## Run a public gateway
 
-A gateway (`python -m gateway.app`) with `CHAIN_URL` set to your follower
-verifies the chain through your node, while its work still lands in the one
-chain. Guide: [VPS.md](VPS.md); the decisions a gateway operator owns
-(logging, blocking) are in [LOGGING-POLICY.md](LOGGING-POLICY.md).
+[`deploy/gateway`](../deploy/gateway/docker-compose.yml) is a public gateway
+in one stack: a chain node that checks every block, a gateway, and Caddy with
+automatic HTTPS for your domain. It seals nothing and loads no model, so a
+small VPS runs it (two cores, 2 GB of RAM, a few GB of disk). Askers pay the
+miners from their own wallets; the gateway holds no coins, its own included.
+
+1. Point your domain's DNS (A, and AAAA if you have IPv6) at the server and
+   open TCP 80 and 443, plus UDP 443 for HTTP/3.
+2. Configure and start it:
+
+   ```sh
+   git clone https://github.com/haruhi-io/haruhi-node.git
+   cd haruhi-node/deploy/gateway
+   python3 ../../scripts/consensus_env.py https://gateway.haruhi.io/chain > consensus.env
+   cp .env.example .env     # DOMAIN, and a GATEWAY_ADMIN_KEY
+   docker compose up -d     # the first start builds Caddy, a few minutes
+   docker compose logs -f chain
+   ```
+
+3. Check it from another network:
+
+   ```sh
+   curl https://gateway.example.org/health          # "chain_work_height" matches ours
+   curl https://gateway.example.org/chain/health    # same height and hash as gateway.haruhi.io
+   curl https://gateway.example.org/v1/models
+   curl -X POST https://gateway.example.org/chain/rpc   # must be 404 "not public"
+   ```
+
+What it does:
+
+- **The chain node** starts from `SEED_PEERS` (both of our gateways by
+  default), checks every block, and passes the work, holds and transfers this
+  gateway takes on to the nodes that seal, so its jobs land in the one chain.
+  `PUBLIC_URL` is set from `DOMAIN`, so sealing nodes announce new blocks to
+  it. If one of our gateways is down it keeps in step through the other.
+- **The gateway** places jobs with the miners connected to it, collects
+  signed votes from the validators the chain drew for each job, and refuses
+  payers and miner payouts on OFAC's SDN list (refreshed daily,
+  `SANCTIONS_REFRESH_HOURS`). The admin key is for blocking abusive payers.
+- **Caddy** publishes only the public routes ([`deploy/caddy/routes.caddy`](../deploy/caddy/routes.caddy)),
+  with the same per-IP limits as ours. It sees each visitor's own IP and
+  trusts no forwarding header. Behind Cloudflare's proxy or a tunnel, use the
+  tunnel listener below instead, or every visitor shares one limit.
+- **Validating** (optional): with a bonded key ([JOIN.md](JOIN.md) "Judge
+  other miners' work"), `docker compose --profile validator up -d` judges
+  through this gateway and the ones in `OTHER_GATEWAYS`.
+
+**Miners and validators have to reach your gateway.** A job needs its miner
+and the validators the chain drew for it connected to the gateway that placed
+it. Until they are, a paid request answers 503 `validators_unavailable` and
+nothing is spent. So [tell us](#tell-us) the URL: we add it to the validators
+we run and to the public gateway list, and miners add it to their
+comma-separated `GATEWAY_URL` ([JOIN.md](JOIN.md)). Then check one paid
+request end to end:
+
+```sh
+python -m wallet pay --gateway https://gateway.example.org --label <yours> \
+  --model tinyllama-1.1b-q4 --max-tokens 50 "Say hello."
+```
+
+What you decide as its operator (what you log, whom you block, your terms,
+`TERMS_VERSION`, `TERMS_URL`, and where you serve) is yours:
+[LOGGING-POLICY.md](LOGGING-POLICY.md). This stack doesn't geo-block: a
+server reached directly gets no location from Cloudflare. A gateway behind
+Cloudflare can use `deploy/caddy/geoblock.caddy` through the tunnel listener
+below.
+
+### A gateway on a node you already run
+
+A gateway (`python -m gateway.app`) with `CHAIN_URL` set to your own node
+verifies the chain through it, while its work still lands in the one chain.
+[`deploy/node`](../deploy/node/docker-compose.yml) runs one next to a
+sealing node; without Docker, see [VPS.md](VPS.md).
 
 ### A public gateway behind a tunnel
 
@@ -212,10 +281,10 @@ the networks are published, not who runs them, unless you want to be named.
   fetches and re-checks the whole chain. `/blocks` serves at most 10,000
   blocks per request, and a full sync pages back through as many requests as
   the chain needs.
-- Followers don't make blocks. Several block producers need a fork rule that
-  isn't built yet, so for now
-  the value of a follower is an independent, verified copy of the ledger
-  that anyone could continue from.
+- Followers don't make blocks. Sealing is open to the sealer set
+  ([pouw.md](pouw.md) "Who seals"; [`deploy/node`](../deploy/node/docker-compose.yml)
+  above), so a follower's value is an independent, verified copy of the
+  ledger that anyone could continue from.
 - A follower doesn't forward hash-lock writes; send them to a sealing node.
 - Writes are passed on one hop, to the sealing peers a node knows. Until
   every sealer knows every other (a seed list they all share), one that

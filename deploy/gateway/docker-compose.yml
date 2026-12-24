@@ -1,0 +1,124 @@
+# A public Haruhi gateway on your own server (docs/FULL-NODE.md "Run a public
+# gateway"): a chain node that checks every block, a gateway, and Caddy with
+# automatic HTTPS for your domain. No inference and no sealing: nothing here
+# loads a model, so a small VPS (two cores, 2 GB of RAM) runs it.
+#
+#   python3 ../../scripts/consensus_env.py https://gateway.haruhi.io/chain > consensus.env
+#   cp .env.example .env     # DOMAIN and two keys
+#   docker compose up -d
+#
+# Only Caddy is published (80 and 443), with the same public routes as
+# gateway.haruhi.io (deploy/caddy/routes.caddy): the chain's operator-only
+# writes (/work/submit, /htlc/*, /rpc) never leave the compose network.
+name: haruhi-gateway
+
+x-node: &node
+  image: ${NODE_IMAGE:-ghcr.io/haruhi-io/haruhi-node:latest}
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: "20m", max-file: "5" }
+
+services:
+  chain:
+    <<: *node
+    command: ["python", "-m", "chain.node"]
+    # The network's consensus settings: the node refuses blocks its peers
+    # accept if one differs. Refresh after a network upgrade.
+    env_file: [consensus.env]
+    environment:
+      PORT: "8332"
+      CHAIN_DATA: /data/chain.jsonl.gz
+      PEER_ID: ${PEER_ID:-haruhi-gateway}
+      UPNP: "0"
+      # Other nodes' /chain URLs: where it starts and syncs, and where the
+      # work, holds and transfers this gateway takes are passed on to be sealed.
+      SEED_PEERS: ${SEED_PEERS:-https://gateway.haruhi.io/chain,https://gateway2.haruhi.io/chain}
+      # How other nodes reach this one, so they can announce blocks to it.
+      PUBLIC_URL: https://${DOMAIN:?set DOMAIN in .env}/chain
+      # A plain node: it checks blocks and seals none. To seal as well, use
+      # deploy/node (docs/FULL-NODE.md "Run a sealing node").
+      SEALER_AUTH: ""
+      HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}"
+      CHAIN_ADMIN_KEY: ${CHAIN_ADMIN_KEY:-}
+      RPC_PASSWORD: ${RPC_PASSWORD:-}   # /rpc stays off without one
+    volumes: [chain-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
+
+  gateway:
+    <<: *node
+    command: ["python", "-m", "gateway.app"]
+    env_file: [consensus.env]
+    environment:
+      PORT: "8080"
+      CHAIN_URL: http://chain:8332
+      PUBLIC_BASE_URL: https://${DOMAIN}
+      VALIDATOR_URLS: ""          # validators pull from it; none are pushed to
+      LOCAL_MINER: "0"            # miners connect to it; it runs no model
+      DEFAULT_MODEL: ${DEFAULT_MODEL:-tinyllama-1.1b-q4}
+      LEDGER_PATH: /data/rewards.db
+      # No wallet and no API keys: every job is paid by whoever asks, from
+      # their own wallet. The admin key is for blocking abusive payers.
+      BLOCKLIST_PATH: /data/blocklist.db
+      # OFAC's SDN list, fetched daily; payers and miner payout addresses on
+      # it are refused. 0 turns screening off.
+      SANCTIONS_PATH: /data/sdn_addresses.json
+      SANCTIONS_REFRESH_HOURS: ${SANCTIONS_REFRESH_HOURS:-24}
+      # Your own terms, if you publish any: payers must accept TERMS_VERSION
+      # before their first job, and acceptances are logged in TERMS_LOG_PATH.
+      TERMS_VERSION: ${TERMS_VERSION:-}
+      # Point these at your own pages before you set TERMS_VERSION.
+      TERMS_URL: ${TERMS_URL:-https://haruhi.io/terms}
+      PRIVACY_URL: ${PRIVACY_URL:-https://haruhi.io/abuse}
+      RISK_URL: ${RISK_URL:-https://haruhi.io/risk}
+      TERMS_LOG_PATH: /data/terms.db
+      # A public notice on every answer, and 1 to refuse new jobs (closing down).
+      GATEWAY_NOTICE: ${GATEWAY_NOTICE:-}
+      GATEWAY_CLOSED: ${GATEWAY_CLOSED:-0}
+      # Per-key limits per minute; Caddy limits per IP.
+      MINER_POLL_RATE_PER_MIN: ${MINER_POLL_RATE_PER_MIN:-240}
+      VALIDATOR_POLL_RATE_PER_MIN: ${VALIDATOR_POLL_RATE_PER_MIN:-120}
+      GATEWAY_ADMIN_KEY: ${GATEWAY_ADMIN_KEY:?set GATEWAY_ADMIN_KEY in .env}
+      HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}"
+    volumes: [gateway-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
+    depends_on: [chain]
+
+  # Optional (--profile validator): judge other miners' work with your own
+  # bonded key, through this gateway and every one in OTHER_GATEWAYS. A key
+  # must judge from one place only: stop any other copy of it first.
+  validator:
+    <<: *node
+    command: ["python", "-m", "validator.pull"]
+    environment:
+      VALIDATOR_WALLET: ${VALIDATOR_WALLET:-/data/validator.json}
+      GATEWAY_URL: http://gateway:8080${OTHER_GATEWAYS:+,}${OTHER_GATEWAYS:-}
+      HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}"
+    volumes: [validator-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
+    depends_on: [gateway]
+    profiles: [validator]
+
+  caddy:
+    # Caddy 2.10 + the rate_limit module, for per-IP limits. The first
+    # `docker compose up` builds it, which takes a few minutes.
+    build:
+      context: ../home
+      dockerfile: Dockerfile.caddy
+    image: haruhi-caddy:local
+    restart: unless-stopped
+    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+    ports: ["80:80", "443:443", "443:443/udp"]
+    environment:
+      DOMAIN: ${DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ../caddy/routes.caddy:/etc/caddy/routes.caddy:ro
+      - ../caddy/ratelimit.caddy:/etc/caddy/ratelimit.caddy:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on: [gateway, chain]
+
+volumes:
+  chain-data:
+  gateway-data:
+  validator-data:
+  caddy-data:
+  caddy-config:

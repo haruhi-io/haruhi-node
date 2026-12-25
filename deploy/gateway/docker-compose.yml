@@ -1,7 +1,7 @@
 # A public Haruhi gateway on your own server (docs/FULL-NODE.md "Run a public
 # gateway"): a chain node that checks every block, a gateway, and Caddy with
 # automatic HTTPS for your domain. No inference and no sealing: nothing here
-# loads a model, so a small VPS (two cores, 2 GB of RAM) runs it.
+# loads a model, so a small VPS (two cores, 4 GB of RAM) runs it.
 #
 #   python3 ../../scripts/consensus_env.py https://gateway.haruhi.io/chain > consensus.env
 #   cp .env.example .env     # DOMAIN and two keys
@@ -34,7 +34,8 @@ services:
       # Other nodes' /chain URLs: where it starts and syncs, and where the
       # work, holds and transfers this gateway takes are passed on to be sealed.
       SEED_PEERS: ${SEED_PEERS:-https://gateway.haruhi.io/chain,https://gateway2.haruhi.io/chain}
-      # How other nodes reach this one, so they can announce blocks to it.
+      # How other nodes reach this one, so they can announce blocks to it
+      # once it is in their SEED_PEERS (until then it polls every 30 s).
       PUBLIC_URL: https://${DOMAIN:?set DOMAIN in .env}/chain
       # A plain node: it checks blocks and seals none. To seal as well, use
       # deploy/node (docs/FULL-NODE.md "Run a sealing node").

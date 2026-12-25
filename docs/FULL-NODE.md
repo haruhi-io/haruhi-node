@@ -167,7 +167,9 @@ docker compose up -d        # add --profile validator to judge as well
 [`deploy/gateway`](../deploy/gateway/docker-compose.yml) is a public gateway
 in one stack: a chain node that checks every block, a gateway, and Caddy with
 automatic HTTPS for your domain. It seals nothing and loads no model, so a
-small VPS runs it (two cores, 2 GB of RAM, a few GB of disk). Askers pay the
+small VPS runs it: two cores, 4 GB of RAM, a few GB of disk. (The chain node's
+first sync peaked at 1.7 GB in our test at block 1,270; once restarted it
+settled under 300 MB.) Askers pay the
 miners from their own wallets; the gateway holds no coins, its own included.
 
 1. Point your domain's DNS (A, and AAAA if you have IPv6) at the server and
@@ -197,7 +199,10 @@ What it does:
 - **The chain node** starts from `SEED_PEERS` (both of our gateways by
   default), checks every block, and passes the work, holds and transfers this
   gateway takes on to the nodes that seal, so its jobs land in the one chain.
-  `PUBLIC_URL` is set from `DOMAIN`, so sealing nodes announce new blocks to
+  It asks its peers for new blocks every 30 seconds (`PEER_POLL_S`), so at
+  first it can run up to that far behind. Sealing nodes announce blocks only
+  to peers they know: once we add your `https://<domain>/chain` to our nodes'
+  `SEED_PEERS` ([tell us](#tell-us)), they announce each new block to
   it. If one of our gateways is down it keeps in step through the other.
 - **The gateway** places jobs with the miners connected to it, collects
   signed votes from the validators the chain drew for each job, and refuses
@@ -223,6 +228,12 @@ request end to end:
 python -m wallet pay --gateway https://gateway.example.org --label <yours> \
   --model tinyllama-1.1b-q4 --max-tokens 50 "Say hello."
 ```
+
+Let `pay` check against the gateway's own chain, its default: a `--chain` node
+one block ahead of your gateway gets a 409 ("read the tip again and retry"),
+and nothing is spent. A miner new to the chain can't take encrypted prompts
+(`--seal`) until its first job is in a block; until then the wallet refuses
+to sign, with "no miner with work on chain".
 
 What you decide as its operator (what you log, whom you block, your terms,
 `TERMS_VERSION`, `TERMS_URL`, and where you serve) is yours:

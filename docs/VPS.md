@@ -24,6 +24,17 @@ miners, users, wallets ──HTTPS──▶ edge VPS (Caddy)  ══WireGuard═
 
 Never register a push-mode miner (`/v1/capacity/register`). In that mode the gateway calls out to the miner's address, so the miner sees your IP. It's admin-only for that reason.
 
+### Why a gateway and a VPS, not a direct connection
+
+Written 2026-12-25 from the docs, git history and saved notes.
+
+- **Why a gateway:** home miners sit behind routers. They make outbound HTTPS calls to pull jobs and return results, so nobody has to forward a port, but they need a reachable place to call.
+- **Why the VPS:** decided 2026-11-15, before the gateway went live, to keep the home IP hidden. A plain DNS record to the home box would publish its IP. Cloudflare's proxy hides the IP in DNS, but the box would still need an open port at home, which old DNS records, an unproxied subdomain or a scan can reveal. With WireGuard the box dials out and nothing opens on the router.
+- **Cloudflare came later:** it went in front of the VPS from 2026-11-28, for DoS protection and then the geo-block. It isn't why the gateway or the VPS exists.
+- **Why not `cloudflared` instead of the VPS:** no reason was recorded. It also dials out, so it would hide the home IP too; `gateway2.haruhi.io` runs that way. Cloudflare's terms are not a known reason. Its CDN terms (read 2026-12-25, last updated 2026-12-14) restrict video and other large files on non-Enterprise plans; we found nothing there about JSON APIs, crypto or Tunnel. The gateway sends small text responses, and model files come from Hugging Face. The main gateway is behind Cloudflare's proxy as well, so the VPS doesn't avoid those terms.
+- **What the VPS still gives us:** an entry point we control. If Cloudflare were ever a problem, DNS could point straight at the VPS and the home IP would stay hidden. That would lose Cloudflare's DoS protection and the geo-block's location headers, so replace those first.
+- **Nodes are different:** since 2026-12-19, nodes may connect to each other directly with visible IPs. The VPS is optional for other operators.
+
 ## Setup
 
 Use Debian or Ubuntu on both machines. Copy the repo to the frontier box (without `models/` and `data/`), and copy the `deploy/edge/` folder to the VPS (`setup.sh` runs `write-caddyfile.sh` from the same folder).

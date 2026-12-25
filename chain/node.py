@@ -2599,7 +2599,12 @@ def _sealer_loop() -> None:
             print(f"[chain] seal failed: {exc}")
 
 
-MAX_BLOCKS_PER_REQUEST = 10_000  # peer sync asks for this many; more is a DoS lever
+MAX_BLOCKS_PER_REQUEST = 10_000  # the most one request may ask for; more is a DoS lever
+# Blocks this node asks a peer for at a time. A block with jobs is ~80 KB of
+# JSON, and a page is held in memory whole. Smaller pages would run a fast
+# first sync into a gateway's public limit of 120 chain requests a minute.
+SYNC_PAGE_BLOCKS = 100
+SYNC_TURN_S = 30.0  # how long one peer's sync waits for another's page (_extend_from)
 
 
 MAX_SUMMARIES_PER_REQUEST = 200  # explorer pages; summaries are small but each walks its block
@@ -3251,7 +3256,7 @@ def _max_plausible_height(now: float | None = None) -> int:
 
 
 def _fetch_chain(peer_url: str, http: Any = None) -> list[dict[str, Any]]:
-    """A peer's whole chain, oldest first, fetched MAX_BLOCKS_PER_REQUEST at a
+    """A peer's whole chain, oldest first, fetched SYNC_PAGE_BLOCKS at a
     time (newest page first, `before` paging back to genesis)."""
     import httpx
 
@@ -3268,7 +3273,7 @@ def _fetch_chain(peer_url: str, http: Any = None) -> list[dict[str, Any]]:
     def pages(client: Any) -> None:
         nonlocal before
         while True:
-            params: dict[str, Any] = {"limit": MAX_BLOCKS_PER_REQUEST}
+            params: dict[str, Any] = {"limit": min(SYNC_PAGE_BLOCKS, MAX_BLOCKS_PER_REQUEST)}
             if before is not None:
                 params["before"] = before
             page = get(client, params)
@@ -3358,42 +3363,84 @@ def _extend_locked(blocks: list[dict[str, Any]]) -> dict[str, Any]:
             "replaced": 0, "added": len(blocks), "requeued": requeued, "incremental": True}
 
 
+def _needs_later_checkpoint(blocks: list[dict[str, Any]]) -> bool:
+    """Whether `blocks` holds pruned blocks that only a checkpoint past its
+    end can vouch for: they can't be checked until the blocks up to it are here."""
+    last = int(blocks[-1]["height"])
+    covered = max((h for h in CHECKPOINTS if h <= last), default=0)
+    if not any(h > last for h in CHECKPOINTS):
+        return False
+    try:
+        return any(int(b["height"]) > covered and _has_pruned(b) for b in blocks)
+    except (AttributeError, KeyError, TypeError):
+        return False  # malformed: _link_ok refuses it
+
+
+_extend_turn = threading.Lock()  # never taken while holding _chain_lock
+
+
 def _extend_from(peer_url: str, http: Any = None) -> dict[str, Any] | None:
     """Adopt the blocks a peer has on top of our tip, fetching only those.
     None when the peer doesn't hold our tip (a fork: a full sync decides), or
-    doesn't serve /blocks/after."""
+    doesn't serve /blocks/after.
+
+    Each page is checked and adopted before the next is fetched, so a first
+    sync never holds the peer's whole chain twice. Pages are only gathered up
+    while they hold pruned blocks whose checkpoint is still to come."""
     import httpx
 
     url = f"{peer_url.rstrip('/')}/blocks/after"
+    limit = min(SYNC_PAGE_BLOCKS, MAX_BLOCKS_PER_REQUEST)
     added, result = 0, None
-    while True:
-        with _chain_lock:
-            tip = _blocks[-1]
-        params = {"height": tip["height"], "hash": tip["hash"], "limit": MAX_BLOCKS_PER_REQUEST}
+    waiting: list[dict[str, Any]] = []  # fetched on top of `tip`, not adopted yet
+    more = True
+    while more:
+        # Syncs from several peers take turns, a page each, so they don't all
+        # fetch the same blocks. A peer that stalls loses its turn, not ours.
+        turn = _extend_turn.acquire(timeout=SYNC_TURN_S)
         try:
-            if http is None:
-                with httpx.Client(timeout=30.0) as client:
-                    resp = client.get(url, params=params)
-            else:
-                resp = http.get(url, params=params, timeout=30.0)
-            resp.raise_for_status()
-            body = resp.json()
-            found, blocks = bool(body["found"]), list(body.get("blocks") or [])
-        except (httpx.HTTPError, KeyError, TypeError, ValueError):
-            return result  # no incremental route there: the caller syncs in full
-        if not found:
-            return result
-        if not blocks:
-            break
-        with _chain_lock:
-            if _blocks[-1]["hash"] != tip["hash"]:
-                return result  # our tip moved meanwhile: let the caller decide
-            if blocks[0].get("height") != tip["height"] + 1:
-                raise HTTPException(400, "peer's blocks don't start after our tip")
-            result = _extend_locked(blocks)
-        added += len(blocks)
-        if len(blocks) < MAX_BLOCKS_PER_REQUEST:
-            break
+            with _chain_lock:
+                if not waiting:
+                    tip = _blocks[-1]
+            last = waiting[-1] if waiting else tip
+            params = {"height": last["height"], "hash": last["hash"], "limit": limit}
+            try:
+                if http is None:
+                    with httpx.Client(timeout=30.0) as client:
+                        resp = client.get(url, params=params)
+                else:
+                    resp = http.get(url, params=params, timeout=30.0)
+                resp.raise_for_status()
+                body = resp.json()
+                found, blocks = bool(body["found"]), list(body.get("blocks") or [])
+            except (httpx.HTTPError, KeyError, TypeError, ValueError):
+                return result  # no incremental route there: the caller syncs in full
+            del resp, body
+            if not found:
+                return result
+            more = len(blocks) >= limit
+            try:
+                follows = [int(b["height"]) for b in blocks] == list(
+                    range(last["height"] + 1, last["height"] + 1 + len(blocks)))
+            except (KeyError, TypeError, ValueError):
+                follows = False
+            if not follows:
+                raise HTTPException(400, "peer's blocks don't start after our tip, one height at a time")
+            waiting += blocks
+            if not waiting or (more and _needs_later_checkpoint(waiting)):
+                continue
+            with _chain_lock:
+                if _blocks[-1]["hash"] == tip["hash"]:
+                    result = _extend_locked(waiting)
+                    added += len(waiting)
+                else:
+                    # Another peer's sync, or our own block, moved the tip: go on
+                    # from there. If that is a fork, the peer says found = false.
+                    more = True
+            waiting = []
+        finally:
+            if turn:
+                _extend_turn.release()
     if result is None:
         with _chain_lock:
             h = _blocks[-1]["height"]

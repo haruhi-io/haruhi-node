@@ -168,6 +168,30 @@ class PruneTests(PruneEnv):
         short = copy.deepcopy(chain_node._blocks[1:9])
         self.assertEqual(chain_node._replay_anchored(short)[-1]["height"], 3)
 
+    def test_paged_sync_waits_for_the_checkpoint_that_covers_pruned_blocks(self) -> None:
+        from test_blocks_without_jobs import _Peer
+
+        before = self.state()
+        chain_node.prune_proofs()
+        peer = _Peer(copy.deepcopy(chain_node._blocks), incremental=True)
+        chain_node.CHAIN_DATA = ""
+
+        def restart_at_3() -> None:
+            with chain_node._chain_lock:
+                chain_node._blocks[:] = chain_node._blocks[:4]
+                chain_node._rebuild_state_locked()
+
+        with mock.patch.object(chain_node, "SYNC_PAGE_BLOCKS", 2):
+            restart_at_3()
+            self.assertTrue(chain_node._sync_from("http://peer", peer)["synced"])
+            self.assertEqual(self.state(), before)
+            self.assertEqual(peer.pages, 0)  # page by page, not the whole chain
+            restart_at_3()
+            self.checkpoint({})  # nothing vouches for the pruned blocks now
+            with self.assertRaises(HTTPException):
+                chain_node._sync_from("http://peer", peer)
+            self.assertEqual(chain_node._blocks[-1]["height"], 3)
+
     def test_sync_takes_a_pruned_chain_only_under_a_checkpoint(self) -> None:
         before = self.state()
         chain_node.prune_proofs()

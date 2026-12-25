@@ -12,6 +12,7 @@ import copy
 import hashlib
 import secrets
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -462,6 +463,61 @@ class IncrementalSyncTests(ForkChoiceTests.__bases__[0]):
         done = chain_node._sync_from("http://peer", peer)
         self.assertEqual((done["added"], peer.after_calls, peer.pages), (12, 3, 0))  # 5 + 5 + 2
         self.assertEqual(chain_node._blocks[-1]["hash"], theirs[-1]["hash"])
+
+    def test_a_first_sync_asks_for_small_pages(self) -> None:
+        _, theirs = self.ahead(lambda: [empty() for _ in range(12)])
+        asked: list[int] = []
+
+        class Peer(_Peer):
+            def get(self, url, params=None, **kw):
+                asked.append(params["limit"])
+                return super().get(url, params=params, **kw)
+
+        with mock.patch.object(chain_node, "SYNC_PAGE_BLOCKS", 5):
+            chain_node._sync_from("http://peer", Peer(theirs, incremental=True))
+        self.assertEqual(asked, [5, 5, 5])
+        self.assertLessEqual(chain_node.SYNC_PAGE_BLOCKS, 200)
+
+    def test_a_tip_moved_by_another_sync_never_refetches_the_whole_chain(self) -> None:
+        _, theirs = self.ahead(lambda: [empty() for _ in range(12)])
+
+        class Peer(_Peer):
+            moved = False
+
+            def get(self, url, params=None, **kw):
+                got = super().get(url, params=params, **kw)
+                if not self.moved:  # another peer's sync lands while this page is on its way
+                    self.moved = True
+                    with chain_node._chain_lock:
+                        chain_node._extend_locked(theirs[len(chain_node._blocks):][:3])
+                return got
+
+        peer = Peer(theirs, incremental=True)
+        done = chain_node._sync_from("http://peer", peer)
+        self.assertEqual((done["added"], peer.pages), (9, 0))
+        self.assertEqual(chain_node._blocks[-1]["hash"], theirs[-1]["hash"])
+
+    def test_two_syncs_fetch_each_block_once(self) -> None:
+        _, theirs = self.ahead(lambda: [empty() for _ in range(12)])
+        peers = [_Peer(theirs, incremental=True) for _ in range(2)]
+        with mock.patch.object(chain_node, "SYNC_PAGE_BLOCKS", 3):
+            threads = [threading.Thread(target=chain_node._sync_from, args=(f"http://p{i}", p))
+                       for i, p in enumerate(peers)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(20)
+        self.assertEqual(chain_node._blocks[-1]["hash"], theirs[-1]["hash"])
+        self.assertEqual(sum(p.pages for p in peers), 0)
+        # 4 full pages, and one empty answer each to learn there is no more
+        self.assertLessEqual(sum(p.after_calls for p in peers), 6)
+
+    def test_a_stalled_peer_does_not_hold_up_another(self) -> None:
+        _, theirs = self.ahead(lambda: [empty() for _ in range(4)])
+        with mock.patch.object(chain_node, "SYNC_TURN_S", 0.05), chain_node._extend_turn:
+            done = chain_node._sync_from("http://peer", _Peer(theirs, incremental=True))
+        self.assertEqual(done["added"], 4)
+        self.assertFalse(chain_node._extend_turn.locked())
 
     def test_a_fork_falls_back_to_the_full_sync(self) -> None:
         self.worked()

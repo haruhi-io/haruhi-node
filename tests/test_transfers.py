@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import httpx
 import uvicorn
@@ -46,6 +48,9 @@ class _Server:
 
 class TransferTests(unittest.TestCase):
     def setUp(self) -> None:
+        env = mock.patch.dict(os.environ)  # _mine_to sets MINER_ADDRESS: put it back after each test
+        env.start()
+        self.addCleanup(env.stop)
         chain_node._blocks[:] = [chain_node._genesis.copy()]
         chain_node._balances.clear()
         chain_node._nonces.clear()
@@ -80,8 +85,6 @@ class TransferTests(unittest.TestCase):
         self.srv.stop()
 
     def _mine_to(self, address: str) -> None:
-        import os
-
         os.environ["MINER_ADDRESS"] = address
         # refresh client env pickup
         self.orch.chain = ChainClient(self.base)

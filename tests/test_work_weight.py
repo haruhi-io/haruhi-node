@@ -10,6 +10,7 @@ from pathlib import Path
 import gateway.app as gateway_app
 from gateway.market import CapacityMarket
 from gateway.orchestrator import Orchestrator
+from haruhi_wallet.store import WalletStore
 from ledger.rewards import RewardLedger
 from miner.worker import MinerWorker
 from proto.capacity import CapacityOffer, ModelOffer
@@ -69,9 +70,11 @@ class OrchestratorTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.ledger = RewardLedger(Path(self.tmp.name) / "r.db")
+        payout = WalletStore(Path(self.tmp.name) / "w.json").create("miner").address
         self.orch = Orchestrator(
             ledger=self.ledger,
-            miner=MinerWorker(miner_id="m", model_id="pouw-mock", model_path="", require_gguf=False),
+            miner=MinerWorker(miner_id="m", model_id="pouw-mock", model_path="", require_gguf=False,
+                              payout_address=payout),
             local_validators=[JudgeValidator(validator_id=f"v{i}") for i in range(1, 4)],
             reward_atoms_fixed=1000,
         )

@@ -207,7 +207,7 @@ So a signed self-pay payment can only ever pay for its own job, once. If the job
 - Until signed work is active (below), the gateway picks the miner and runs the validators, so a dishonest gateway could pay a miner it colludes with for a job judged by validators it controls. It can't send the coins anywhere else, though. Signed work removes that trust, and `--pick-miner` lets the wallet choose the miner.
 - A hold lives on the chain node the gateway talks to. With several block producers, another node could still include a conflicting transfer. That matters once other people run full nodes (the same point as the chain write endpoints in STATUS).
 
-CLI: `python -m wallet pay --gateway https://gateway.haruhi.io --max-coins 100 "question"`. The full API reference is served at `/docs` on the gateway (`python -m gateway.apidocs` writes a static copy).
+CLI: `python -m wallet pay --max-coins 100 "question"`. It tries both public gateways in turn; `--gateway` takes your own list, comma-separated. The full API reference is served at `/docs` on the gateway (`python -m gateway.apidocs` writes a static copy).
 
 ## Signed work: the chain checks the work itself
 

@@ -23,7 +23,7 @@ There is no streaming. `ChatCompletionRequest.stream` exists ([proto/schemas.py]
 | Email to bullet points (~140-word email) | Qwen3-8B | 164 / 165 tokens | 0.47–0.59 s | 19.9 s / 23.6 s |
 | Same email | gpt-oss-120b | 100 tokens (hit the limit) | 0.49 s | 30.2 s |
 
-So about 8 tok/s end to end for the 8B, against ~11 tok/s generation alone. The network is not the cost: a round trip from the home LAN to the gateway (Cloudflare, then the edge VPS in Buffalo, then WireGuard back to the frontier) is ~0.2 s, about 1 s per request in total.
+So about 8 tok/s end to end for the 8B, against ~11 tok/s generation alone. The network is not the cost: a round trip from the home LAN to the gateway (Cloudflare, then the edge VPS, then WireGuard back to the frontier) is ~0.2 s, about 1 s per request in total.
 
 **Why it matters beyond comfort:** most OpenAI-compatible clients (chat UIs, editor plugins, agent frameworks) send `stream: true` by default. Clients that expect server-sent events fail on a single JSON body, or time out on a long silent request. Those tools also can't call the gateway directly today, since every job is signed by the asker's wallet; a local OpenAI-compatible proxy that signs each job with the user's own wallet could bridge that later. Streaming decides whether such a bridge would work with existing tools at all.
 

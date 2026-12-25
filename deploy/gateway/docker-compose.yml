@@ -1,7 +1,7 @@
 # A public Haruhi gateway on your own server (docs/FULL-NODE.md "Run a public
 # gateway"): a chain node that checks every block, a gateway, and Caddy with
 # automatic HTTPS for your domain. No inference and no sealing: nothing here
-# loads a model, so a small VPS (two cores, 4 GB of RAM) runs it.
+# loads a model, so a small VPS (two cores, 2 GB of RAM) runs it.
 #
 #   python3 ../../scripts/consensus_env.py https://gateway.haruhi.io/chain > consensus.env
 #   cp .env.example .env     # DOMAIN and two keys

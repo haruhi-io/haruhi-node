@@ -167,10 +167,9 @@ docker compose up -d        # add --profile validator to judge as well
 [`deploy/gateway`](../deploy/gateway/docker-compose.yml) is a public gateway
 in one stack: a chain node that checks every block, a gateway, and Caddy with
 automatic HTTPS for your domain. It seals nothing and loads no model, so a
-small VPS runs it: two cores, 4 GB of RAM, a few GB of disk. (The chain node
-needs under 500 MB for a first sync at block 1,330, but it keeps the whole
-chain in memory, about 190 MB more for each day of full blocks: see
-[Limits today](#limits-today).) Askers pay the
+small VPS runs it: two cores, 2 GB of RAM, and disk for the chain, which grows
+by about 100 MB a day. (The chain node peaked at 330 MB in a first sync at
+block 1,360, and old blocks stay on disk.) Askers pay the
 miners from their own wallets; the gateway holds no coins, its own included.
 
 1. Point your domain's DNS (A, and AAAA if you have IPv6) at the server and
@@ -292,8 +291,11 @@ the networks are published, not who runs them, unless you want to be named.
   (`/blocks/after`). After a fork, or from an upstream without that route, it
   fetches and re-checks the whole chain. Blocks are fetched 100 at a time,
   and a first sync checks and stores each page before it asks for the next.
-- A node keeps every block in memory: about 135 KB for a block with jobs, so
-  roughly 190 MB a day at one a minute. Watch it on a small server.
+- The block log grows by about 70 KB for a block with jobs, so roughly 100 MB
+  a day at one a minute. The last 256 blocks are also kept in memory
+  (`BLOCKS_IN_MEMORY`); older ones are read from the log when asked for. A
+  node without `CHAIN_DATA`, or on Windows without Docker, keeps them all in
+  memory: about 190 MB a day.
 - Followers don't make blocks. Sealing is open to the sealer set
   ([pouw.md](pouw.md) "Who seals"; [`deploy/node`](../deploy/node/docker-compose.yml)
   above), so a follower's value is an independent, verified copy of the

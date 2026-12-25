@@ -11,16 +11,19 @@ import json
 import os
 import secrets
 import shutil
+import sys
+import tempfile
 import threading
 import time
 import uuid
 import zlib
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import zmq
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
 
@@ -28,6 +31,7 @@ from chain.burn_floor import WorkWindow, block_work_units, floor_per_unit
 from chain.consensus import BlockTemplate, PouwBlockValidator
 from chain.emission import reward_atoms
 from chain.p2p import NETWORK_MAGIC, PROTOCOL_VERSION, USER_AGENT, PeerBook, dialback_url
+from chain.store import CAN_SPILL, BlockList, LogFile, Ref, scan_log
 from chain.upnp import PortMapper
 from proto.schemas import ACCEPTED_JOB_KINDS, Attestation, PouwCommitment, job_kind_accepted, work_root_of
 from haruhi_wallet.address import is_valid_address
@@ -156,6 +160,9 @@ PEER_ID = os.getenv("PEER_ID", f"node-{uuid.uuid4().hex[:8]}")
 # A name ending in .gz is written gzip-compressed, one gzip member per block:
 # keys and signatures are hex, so this roughly halves the file.
 CHAIN_DATA = os.getenv("CHAIN_DATA", "")
+# How many recent blocks stay in memory whole; older ones are read back from
+# CHAIN_DATA when needed (chain/store.py). Without CHAIN_DATA all of them stay.
+BLOCKS_IN_MEMORY = int(os.getenv("BLOCKS_IN_MEMORY", "256"))
 # Drop the signatures of old jobs from this node's blocks, keeping their hash
 # (docs/pouw.md "Pruning"). Only behind a checkpoint, and only blocks old
 # enough that no dispute can cite them. Off by default: a node that keeps
@@ -291,7 +298,41 @@ validator = PouwBlockValidator(activation_height=POUW_ACTIVATION_HEIGHT)
 peers = PeerBook(self_id=PEER_ID)
 
 _chain_lock = threading.Lock()
-_blocks: list[dict[str, Any]] = []
+
+
+class BlockDigest(NamedTuple):
+    """What the node still needs to know at once about a block that has left memory."""
+
+    units: int  # work units
+    minted: int  # atoms its coinbase issued
+    votes: tuple[tuple[str, int], ...]  # (validator, signed votes)
+    pruned: bool  # holds a job whose signatures were pruned
+    prunable: bool  # holds a signed job that still has them
+
+
+def _block_digest(b: dict[str, Any]) -> BlockDigest:
+    work = (b.get("pouw") or {}).get("work") or []
+    votes: dict[str, int] = {}
+    for w in work:
+        for v in w.get("votes") or []:
+            vid = v.get("validator_id", "") if isinstance(v, dict) else ""
+            if vid:
+                vid = sys.intern(vid)
+                votes[vid] = votes.get(vid, 0) + 1
+    return BlockDigest(
+        units=block_work_units(b),
+        minted=sum(int(t.get("value_atoms", 0)) for t in b.get("tx") or [] if t.get("coinbase")),
+        votes=tuple(votes.items()),
+        pruned=any(is_pruned(e) for e in work),
+        prunable=any("seed_height" in e and not is_pruned(e) for e in work),
+    )
+
+
+def _block_list(blocks: Any = ()) -> BlockList:
+    return BlockList(blocks, keep=BLOCKS_IN_MEMORY, digest_of=_block_digest)
+
+
+_blocks = _block_list()  # like a list of blocks; old ones are read from the log
 _genesis = {
     "hash": "0" * 64,
     "height": 0,
@@ -1133,8 +1174,12 @@ def checkpoint_anchor(chain: list[dict[str, Any]]) -> int:
     """The highest checkpointed height `chain` (indexed by height) holds with the checkpointed
     hash; 0 if none. Block hashes link back from there, so when every block up to it passes
     `_link_ok`, the chain up to it is the pinned history and nothing else."""
-    return max((h for h, x in CHECKPOINTS.items()
-                if 1 <= h < len(chain) and isinstance(chain[h], dict) and chain[h].get("hash") == x), default=0)
+    def hash_at(h: int) -> Any:
+        if isinstance(chain, BlockList):
+            return chain.hash_at(h)
+        return chain[h].get("hash") if isinstance(chain[h], dict) else None
+
+    return max((h for h, x in CHECKPOINTS.items() if 1 <= h < len(chain) and hash_at(h) == x), default=0)
 
 
 def _cites_pruned(body: dict[str, Any], chain: list[dict[str, Any]] | None) -> bool:
@@ -1332,28 +1377,35 @@ def _is_gz(p: Path) -> bool:
     return p.suffix == ".gz"
 
 
-def _read_log(p: Path) -> tuple[list[str], bool]:
-    """(lines, torn). A .gz log is a run of gzip members; one that does not
-    decompress to its end is a torn write, and everything from it on is left out."""
-    if not _is_gz(p):
-        return p.read_text(encoding="utf-8").splitlines(), False
-    data, out, torn = p.read_bytes(), [], False
-    while data:
-        member = zlib.decompressobj(wbits=31)
-        try:
-            text = member.decompress(data)
-        except zlib.error:
-            torn = True
-            break
-        if not member.eof:
-            torn = True
-            break
-        out.append(text)
-        data = member.unused_data
-    try:
-        return b"".join(out).decode("utf-8").splitlines(), torn
-    except UnicodeDecodeError:
-        return [], True
+def _read_log(p: Path) -> tuple[BlockList, int, bool]:
+    """(blocks, lines, torn): the blocks of a log up to the first line that
+    isn't one, how many lines it holds in all, and whether it ends in a torn
+    write (a .gz log is a run of gzip members; one that does not decompress to
+    its end, and everything from it on, is left out). Only the blocks' places
+    in the log are kept, not the blocks."""
+    gz = _is_gz(p)
+    file = LogFile.open(p, gz) if CAN_SPILL else None
+    blocks, lines, good = _block_list(), 0, True
+    for part in scan_log(p, gz):
+        if part is None:
+            return blocks, lines, True
+        offset, length, data = part
+        texts = [t for t in data.split(b"\n") if t.strip()]
+        lines += len(texts)
+        for text in texts:
+            if not good:
+                break
+            try:
+                block = json.loads(text)
+            except ValueError:
+                block = None  # torn write at the tail
+            if not isinstance(block, dict):
+                good = False
+            elif file is not None and len(texts) == 1:
+                blocks.add_stored(block, Ref(file, offset, length))
+            else:
+                blocks.append(block)
+    return blocks, lines, False
 
 
 def _log_bytes(block: dict[str, Any], gz: bool) -> bytes:
@@ -1361,29 +1413,31 @@ def _log_bytes(block: dict[str, Any], gz: bool) -> bytes:
     return zlib.compress(line, 6, wbits=31) if gz else line
 
 
-def _replay(blocks: list[dict[str, Any]], anchor: int) -> list[dict[str, Any]]:
+def _replay(blocks: Any, anchor: int) -> BlockList:
     """Genesis plus the leading blocks that pass every rule."""
-    loaded: list[dict[str, Any]] = [_genesis]
+    blocks = blocks if isinstance(blocks, BlockList) else _block_list(blocks)
+    loaded = _block_list([_genesis])
     seen: set[str] = set()
     window = WorkWindow(BURN_FLOOR_WINDOW_BLOCKS)  # blocks before the one being checked
     vwindow = ValidatorWindow()
     vwindow.push_block(_genesis)
     disputed: set[str] = set()
     revealed: set[str] = set()
-    for block in blocks:
+    for i in range(len(blocks)):
+        block = blocks[i]
         if not _link_ok(loaded[-1], block, seen, window, vwindow, loaded, disputed, revealed, anchor):
             break
-        loaded.append(block)
+        loaded.take(blocks, i, block)
         window.push_block(block)
         vwindow.push_block(block)
     return loaded
 
 
-def _replay_anchored(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _replay_anchored(blocks: Any) -> BlockList:
     """`_replay`, trusting pruned blocks only when the chain really reaches
     the checkpoint that covers them. If it stops short of it, nothing vouches
     for the pruned blocks it did accept: replay again and stop at the first."""
-    anchor = checkpoint_anchor([_genesis, *blocks])
+    anchor = checkpoint_anchor(_block_list([_genesis]) + blocks)
     loaded = _replay(blocks, anchor)
     if anchor and loaded[-1]["height"] < anchor:
         loaded = _replay(blocks, 0)
@@ -1393,22 +1447,13 @@ def _replay_anchored(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def load_chain(path: str | os.PathLike[str]) -> dict[str, Any]:
     """Replay the block log. Stops at the first unreadable or unlinked block."""
     p = Path(path)
-    loaded: list[dict[str, Any]] = [_genesis]
+    loaded = _block_list([_genesis])
     dropped = 0
     if p.exists():
-        lines, torn = _read_log(p)
-        lines = [line for line in lines if line.strip()]
-        blocks: list[dict[str, Any]] = []
-        for line in lines:
-            try:
-                block = json.loads(line)
-            except json.JSONDecodeError:
-                break  # torn write at the tail
-            if not isinstance(block, dict):
-                break
-            blocks.append(block)
+        blocks, lines, torn = _read_log(p)
         loaded = _replay_anchored(blocks)
-        dropped = len(lines) - (len(loaded) - 1)
+        del blocks
+        dropped = lines - (len(loaded) - 1)
         if torn and not dropped:
             dropped = 1  # the half-written block: rewrite the log so the next append is clean
     with _chain_lock:
@@ -1416,7 +1461,8 @@ def load_chain(path: str | os.PathLike[str]) -> dict[str, Any]:
         # nonce, balance) ends the valid chain there.
         _blocks[:] = [_genesis]
         _rebuild_state_locked()
-        for n, block in enumerate(loaded[1:], start=1):
+        for n in range(1, len(loaded)):
+            block = loaded[n]
             try:
                 _apply_block_locked(block)
             except ValueError:
@@ -1425,8 +1471,8 @@ def load_chain(path: str | os.PathLike[str]) -> dict[str, Any]:
                 _blocks[:] = loaded
                 _rebuild_state_locked()
                 break
-            _blocks.append(block)
-        pruned = [b["height"] for b in _blocks[1:] if _has_pruned(b)]
+            _blocks.take(loaded, n, block)
+        pruned = [i for i in range(1, len(_blocks)) if _blocks.digest_at(i).pruned]
         if pruned and checkpoint_anchor(_blocks) < pruned[-1]:
             # Cut short of the checkpoint that covered its pruned blocks.
             dropped += len(_blocks) - pruned[0]
@@ -1441,20 +1487,41 @@ def load_chain(path: str | os.PathLike[str]) -> dict[str, Any]:
             backup = p.with_name(f"{p.stem}.rejected-{int(time.time())}{p.suffix}")
             shutil.copy2(p, backup)
             _rewrite_log_locked(p)
+        _lookup_locked("")  # index now, not in the first request that looks up a hash
     if dropped:
         print(f"[chain] dropped {dropped} invalid line(s) from {p}; original kept at {backup}")
-    return {"height": loaded[-1]["height"], "dropped": dropped}
+    return {"height": loaded.height_at(-1), "dropped": dropped}
 
 
-def _append_block_log(block: dict[str, Any]) -> None:
+_log_file: LogFile | None = None  # CHAIN_DATA, open for reading
+
+
+def _log_file_of(p: Path) -> LogFile | None:
+    """`p` open for reading, reused until another file takes its place."""
+    global _log_file
+    if not CAN_SPILL:
+        return None
+    st = os.stat(p)
+    if _log_file is None or _log_file.key != (st.st_dev, st.st_ino) or _log_file.gz != _is_gz(p):
+        _log_file = LogFile.open(p, _is_gz(p))
+    return _log_file
+
+
+def _append_block_log(block: dict[str, Any]) -> Ref | None:
+    """Write a block to the log for good. Where it is, so it can leave memory later."""
     if not CHAIN_DATA:
-        return
+        return None
     p = Path(CHAIN_DATA)
     p.parent.mkdir(parents=True, exist_ok=True)
+    data = _log_bytes(block, _is_gz(p))
     with p.open("ab") as f:
-        f.write(_log_bytes(block, _is_gz(p)))
+        f.seek(0, os.SEEK_END)
+        offset = f.tell()
+        f.write(data)
         f.flush()
         os.fsync(f.fileno())
+    file = _log_file_of(p)
+    return Ref(file, offset, len(data)) if file else None
 
 
 def _rewrite_log_locked(p: Path | None = None) -> None:
@@ -1465,12 +1532,23 @@ def _rewrite_log_locked(p: Path | None = None) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_suffix(target.suffix + ".tmp")
     gz = _is_gz(target)
+    places: list[tuple[int, int]] = []
     with tmp.open("wb") as f:
-        for b in _blocks[1:]:
-            f.write(_log_bytes(b, gz))
+        offset = 0
+        for i in range(1, len(_blocks)):
+            ref = _blocks.ref_at(i)
+            # A block that is only on disk is copied as it stands.
+            data = ref.raw() if ref is not None and ref.file.gz == gz else _log_bytes(_blocks[i], gz)
+            f.write(data)
+            places.append((offset, len(data)))
+            offset += len(data)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, target)
+    file = _log_file_of(target)
+    if file is not None:
+        for i, (offset, length) in enumerate(places, start=1):
+            _blocks.put_on_disk(i, Ref(file, offset, length))
 
 
 def prune_limit_locked() -> int:
@@ -1488,12 +1566,16 @@ def prune_proofs() -> dict[str, Any]:
     with _chain_lock:
         limit = prune_limit_locked()
         jobs = 0
-        for b in _blocks[1:max(1, limit + 1)]:
+        for h in range(1, min(limit + 1, len(_blocks))):
+            if not _blocks.digest_at(h).prunable:
+                continue
+            b = _blocks[h]
             work = b["pouw"]["work"]
             for i, e in enumerate(work):
                 if "seed_height" in e and not is_pruned(e):
                     work[i] = prune_entry(e)
                     jobs += 1
+            _blocks[h] = b  # it differs from its copy on disk until the log is rewritten
         if jobs:
             _rewrite_log_locked()
     return {"pruned_jobs": jobs, "upto": max(0, limit)}
@@ -1715,9 +1797,9 @@ def _final_locked(height: int) -> bool:
 @app.get("/rest/block/{block_hash}.json")
 def get_block_rest(block_hash: str) -> dict[str, Any]:
     with _chain_lock:
-        for b in _blocks:
-            if b["hash"] == block_hash:
-                return b
+        i = _blocks.find_hash(block_hash)
+        if i is not None:
+            return _blocks[i]
     raise HTTPException(404, "block not found")
 
 
@@ -1757,7 +1839,8 @@ def rpc(
             block_hash = params[0]
             verbosity = params[1] if len(params) > 1 else 1
             with _chain_lock:
-                block = next((b for b in _blocks if b["hash"] == block_hash), None)
+                i = _blocks.find_hash(block_hash)
+                block = _blocks[i] if i is not None else None
             if block is None:
                 raise ValueError("Block not found")
             result = block if verbosity else block["hash"]
@@ -2036,21 +2119,17 @@ def work_judging(blocks: int = 1440) -> dict[str, Any]:
         founders = founder_addresses(tip["height"])
     founder_votes = outside_votes = 0
     outside: set[str] = set()
-    for b in window:
-        for w in (b.get("pouw") or {}).get("work", []):
-            for v in w.get("votes") or []:
-                vid = v.get("validator_id", "") if isinstance(v, dict) else ""
-                if not vid:
-                    continue
-                if vid in founders:
-                    founder_votes += 1
-                else:
-                    outside_votes += 1
-                    outside.add(vid)
+    for i in range(len(window)):
+        for vid, count in window.digest_at(i).votes:
+            if vid in founders:
+                founder_votes += count
+            else:
+                outside_votes += count
+                outside.add(vid)
     total = founder_votes + outside_votes
     return {
         "height": tip["height"],
-        "from_height": window[0]["height"] if window else tip["height"],
+        "from_height": window.height_at(0) if window else tip["height"],
         "blocks": len(window),
         "votes": total,
         "founder_votes": founder_votes,
@@ -2555,13 +2634,14 @@ def seal_block(now: float | None = None) -> dict[str, Any] | None:
             block["sealer"] = sealer
             _note_signed_locked(sealer["address"], height, bhash)  # durable before the signature exists
             block["sealer_sig"] = sign_with(plan["key"], seal_message(bhash))[1]
-        _append_block_log(block)  # durable before it counts
-        _blocks.append(block)
+        ref = _append_block_log(block)  # durable before it counts
+        _blocks.append(block, ref)
         _credit_coinbase_locked(outputs, height)
         validator.seen_job_ids.update(e["job_id"] for e in work)
         _job_heights.update((e["job_id"], height) for e in work)
         _work_window.push_block(block)  # the next floor is measured with this block in
         _vwindow.push_block(block)
+        _lookup_locked("")  # index it while it is in memory
         _pending_work[:] = keep
 
     if _zmq_sock is not None:
@@ -2610,7 +2690,32 @@ SYNC_TURN_S = 30.0  # how long one peer's sync waits for another's page (_extend
 MAX_SUMMARIES_PER_REQUEST = 200  # explorer pages; summaries are small but each walks its block
 
 
+def _stream_blocks(head: dict[str, Any], blocks: BlockList) -> StreamingResponse:
+    """`head` plus {"blocks": [...]} as JSON, a block at a time: a long list never sits in memory."""
+    def parts() -> Any:
+        yield json.dumps(head, separators=(",", ":")).encode()[:-1] + (b"," if head else b"") + b'"blocks":['
+        for i in range(len(blocks)):
+            yield (b"," if i else b"") + blocks.json_at(i)
+        yield b"]}"
+
+    return StreamingResponse(parts(), media_type="application/json")
+
+
 @app.get("/blocks")
+def blocks_route(limit: int = 20, before: int | None = None, summary: bool = False) -> Any:
+    if summary:
+        return list_blocks(limit, before, summary=True)
+    return _stream_blocks({}, _pick_blocks(limit, before, MAX_BLOCKS_PER_REQUEST)[0])
+
+
+def _pick_blocks(limit: int, before: int | None, cap: int) -> tuple[BlockList, int]:
+    """(up to `limit` blocks below `before`, newest first; the tip's height)."""
+    limit = max(1, min(int(limit), cap))
+    with _chain_lock:
+        end = len(_blocks) if before is None else max(0, min(int(before), len(_blocks)))
+        return _blocks[max(0, end - limit):end].turned_round(), _blocks.height_at(-1)
+
+
 def list_blocks(limit: int = 20, before: int | None = None, summary: bool = False) -> dict[str, Any]:
     """Newest first. `before` pages back (blocks below that height); `summary` drops the bodies.
 
@@ -2619,17 +2724,26 @@ def list_blocks(limit: int = 20, before: int | None = None, summary: bool = Fals
     """
     cap = MAX_SUMMARIES_PER_REQUEST if summary else MAX_BLOCKS_PER_REQUEST
     # Capped: an unbounded limit made one public request serialize the whole chain.
-    limit = max(1, min(int(limit), cap))
-    with _chain_lock:
-        end = len(_blocks) if before is None else max(0, min(int(before), len(_blocks)))
-        picked = list(reversed(_blocks[max(0, end - limit):end]))
-        if not summary:
-            return {"blocks": picked}
-        return {"height": _blocks[-1]["height"], "blocks": [_block_summary(b) for b in picked]}
+    picked, tip = _pick_blocks(limit, before, cap)
+    if not summary:
+        return {"blocks": list(picked)}
+    return {"height": tip, "blocks": [_block_summary(b) for b in picked]}
 
 
 @app.get("/blocks/after")
+def blocks_after_route(height: int, hash: str, limit: int = MAX_BLOCKS_PER_REQUEST) -> Any:
+    got = _blocks_after(height, hash, limit)
+    if not got["found"]:
+        return got
+    return _stream_blocks({k: v for k, v in got.items() if k != "blocks"}, got["blocks"])
+
+
 def blocks_after(height: int, hash: str, limit: int = MAX_BLOCKS_PER_REQUEST) -> dict[str, Any]:
+    got = _blocks_after(height, hash, limit)
+    return {**got, "blocks": list(got["blocks"])} if got["found"] else got
+
+
+def _blocks_after(height: int, hash: str, limit: int = MAX_BLOCKS_PER_REQUEST) -> dict[str, Any]:
     """The blocks after the caller's tip, oldest first: how a node keeps up
     without fetching the whole chain (docs/FULL-NODE.md "Limits today").
 
@@ -2639,7 +2753,7 @@ def blocks_after(height: int, hash: str, limit: int = MAX_BLOCKS_PER_REQUEST) ->
     limit = max(1, min(int(limit), MAX_BLOCKS_PER_REQUEST))
     with _chain_lock:
         tip = _blocks[-1]
-        if not 0 <= int(height) < len(_blocks) or _blocks[int(height)]["hash"] != hash:
+        if not 0 <= int(height) < len(_blocks) or _blocks.hash_at(int(height)) != hash:
             return {"found": False, "tip_height": tip["height"], "tip_hash": tip["hash"]}
         return {"found": True, "tip_height": tip["height"], "tip_hash": tip["hash"],
                 "blocks": _blocks[int(height) + 1:int(height) + 1 + limit]}
@@ -2705,7 +2819,7 @@ _lookup_mark: tuple[int, str] = (0, "")  # (blocks indexed, hash of the last one
 def _lookup_locked(key: str) -> int | None:
     global _lookup_mark
     n, last = _lookup_mark
-    if n > len(_blocks) or (n and _blocks[n - 1]["hash"] != last):
+    if n > len(_blocks) or (n and _blocks.hash_at(n - 1) != last):
         _lookup_index.clear()
         n = 0
     for b in _blocks[n:]:
@@ -2715,14 +2829,15 @@ def _lookup_locked(key: str) -> int | None:
             txid = _block_entry_txid(e, h)
             if txid:
                 _lookup_index[txid] = h
-    _lookup_mark = (len(_blocks), _blocks[-1]["hash"])
+    _lookup_mark = (len(_blocks), _blocks.hash_at(-1))
     return _lookup_index.get(key)
 
 
 def _block_at_locked(height: int) -> dict[str, Any] | None:
-    if 0 <= height < len(_blocks) and _blocks[height]["height"] == height:
+    if 0 <= height < len(_blocks) and _blocks.height_at(height) == height:
         return _blocks[height]
-    return next((b for b in _blocks if b["height"] == height), None)
+    i = next((i for i in range(len(_blocks)) if _blocks.height_at(i) == height), None)
+    return _blocks[i] if i is not None else None
 
 
 def _is_hex64(s: str) -> bool:
@@ -2776,11 +2891,11 @@ def _minted_atoms_locked(height: int) -> int:
     schedule from REWARD_BY_WORK_FROM_HEIGHT (a light block mints less)."""
     global _minted_mark
     h, mark_hash, total = _minted_mark  # _blocks[i] is the block at height i
-    if h > height or (h and _blocks[h]["hash"] != mark_hash):
+    if h > height or (h and _blocks.hash_at(h) != mark_hash):
         h, total = 0, 0  # reorg below the mark: recount
     for x in range(h + 1, height + 1):
-        total += sum(int(t.get("value_atoms", 0)) for t in _blocks[x].get("tx") or [] if t.get("coinbase"))
-    _minted_mark = (height, _blocks[height]["hash"], total)
+        total += _blocks.digest_at(x).minted
+    _minted_mark = (height, _blocks.hash_at(height), total)
     return total
 
 
@@ -3255,13 +3370,30 @@ def _max_plausible_height(now: float | None = None) -> int:
     return 1 + max(0, int(now + MAX_FUTURE_S - first)) // max(1, BLOCK_INTERVAL_S)
 
 
-def _fetch_chain(peer_url: str, http: Any = None) -> list[dict[str, Any]]:
-    """A peer's whole chain, oldest first, fetched SYNC_PAGE_BLOCKS at a
-    time (newest page first, `before` paging back to genesis)."""
+def _spool() -> Any:
+    """A scratch file, next to the log, for a peer's blocks until they are
+    adopted. None: keep them in memory, like every block of a node without a log."""
+    if not CHAIN_DATA or not CAN_SPILL:
+        return None
+    where = Path(CHAIN_DATA).parent
+    where.mkdir(parents=True, exist_ok=True)
+    return tempfile.TemporaryFile(dir=where)
+
+
+def _fetch_chain(peer_url: str, http: Any = None) -> BlockList:
+    """A peer's chain, oldest first, fetched SYNC_PAGE_BLOCKS at a time (newest
+    page first, `before` paging back) down to the first block we hold too:
+    below it the two chains are one, because each hash covers the one before,
+    and our own blocks are used. Down to genesis if they share nothing else."""
     import httpx
 
     url = f"{peer_url.rstrip('/')}/blocks"
-    newest_first: list[dict[str, Any]] = []
+    newest_first = _block_list()
+    spool = _spool()
+    file = LogFile(os.dup(spool.fileno()), True) if spool is not None else None
+    with _chain_lock:
+        ours = _blocks[:]
+    joined = -1  # the highest block both chains hold
     limit = _max_plausible_height()
     before: int | None = None
 
@@ -3271,7 +3403,7 @@ def _fetch_chain(peer_url: str, http: Any = None) -> list[dict[str, Any]]:
         return resp.json().get("blocks", [])
 
     def pages(client: Any) -> None:
-        nonlocal before
+        nonlocal before, joined
         while True:
             params: dict[str, Any] = {"limit": min(SYNC_PAGE_BLOCKS, MAX_BLOCKS_PER_REQUEST)}
             if before is not None:
@@ -3287,7 +3419,19 @@ def _fetch_chain(peer_url: str, http: Any = None) -> list[dict[str, Any]]:
                 raise HTTPException(400, f"peer claims height {top}; no valid chain is past {limit} yet")
             if [int(b.get("height", -1)) for b in page] != list(range(top, top - len(page), -1)) or lowest < 0:
                 raise HTTPException(400, "peer's block pages don't go back one height at a time")
-            newest_first.extend(page)
+            for b in page:
+                h = int(b["height"])
+                if 0 < h < len(ours) and ours.hash_at(h) == b.get("hash"):
+                    joined = h
+                    return
+                if file is None:
+                    newest_first.append(b)
+                    continue
+                data = _log_bytes(b, True)
+                newest_first.add_stored(b, Ref(file, spool.tell(), len(data)))
+                spool.write(data)
+            if spool is not None:
+                spool.flush()
             if lowest <= 0:
                 return
             before = lowest
@@ -3297,7 +3441,9 @@ def _fetch_chain(peer_url: str, http: Any = None) -> list[dict[str, Any]]:
             pages(client)
     else:
         pages(http)
-    return list(reversed(newest_first))
+    if spool is not None:
+        spool.close()  # flushes; `file` keeps it readable
+    return ours[:joined + 1] + newest_first.turned_round()
 
 
 def _fork_work_from() -> int:
@@ -3312,6 +3458,8 @@ def _chain_work_since(chain: list[dict[str, Any]], common: int) -> int:
     """Work units fork choice weighs in the blocks of `chain` (indexed by
     height) above `common`: only from `_fork_work_from()` on."""
     start = max(common + 1, _fork_work_from())
+    if isinstance(chain, BlockList):
+        return sum(chain.digest_at(i).units for i in range(start, len(chain)))
     return sum(block_work_units(b) for b in chain[start:])
 
 
@@ -3320,7 +3468,7 @@ def _extend_locked(blocks: list[dict[str, Any]]) -> dict[str, Any]:
     live state and apply them in place: the same checks a full sync runs, on
     only the new blocks. Raises HTTPException(400) if any fails; then nothing
     changes."""
-    chain = list(_blocks)  # indexed by height: the blocks before the one checked
+    chain = _blocks[:]  # indexed by height: the blocks before the one checked
     window, vwindow = _work_window.copy(), _vwindow.copy()
     seen, disputed, revealed = set(validator.seen_job_ids), set(_disputed), set(_revealed)
     anchor = checkpoint_anchor(chain + blocks)
@@ -3333,7 +3481,7 @@ def _extend_locked(blocks: list[dict[str, Any]]) -> dict[str, Any]:
         chain.append(block)
         window.push_block(block)
         vwindow.push_block(block)
-    old = list(_blocks)
+    old = _blocks[:]
     held = dict(_held)  # running self-pay jobs keep their reservations if still valid
     pools = _pools_locked()
     for pool in (_mempool, _htlc_pool, _dispute_pool, _reveal_pool, _held):
@@ -3357,8 +3505,9 @@ def _extend_locked(blocks: list[dict[str, Any]]) -> dict[str, Any]:
             continue  # its job landed in one of the new blocks, or its nonce is used
         _mempool.pop(txid, None)
         _held[txid] = (tx, exp, gw)
-    for block in blocks:
-        _append_block_log(block)
+    for i, block in enumerate(blocks, start=len(old)):
+        _blocks.put_on_disk(i, _append_block_log(block))
+    _lookup_locked("")  # index them while they are in memory
     return {"synced": True, "local_height": _blocks[-1]["height"], "blocks": len(_blocks),
             "replaced": 0, "added": len(blocks), "requeued": requeued, "incremental": True}
 
@@ -3495,12 +3644,12 @@ def _sync_from(peer_url: str, http: Any = None, upstream: bool = False) -> dict[
 
     with _chain_lock:
         local_height = _blocks[-1]["height"]
-        remote_height = remote[-1]["height"]
-        if remote[0]["hash"] != _blocks[0]["hash"]:
+        remote_height = remote.height_at(-1)
+        if remote.hash_at(0) != _blocks.hash_at(0):
             raise HTTPException(400, "genesis mismatch; refusing sync")
         common = 0
         while (common + 1 <= local_height and common + 1 < len(remote)
-               and remote[common + 1].get("hash") == _blocks[common + 1]["hash"]):
+               and remote.hash_at(common + 1) == _blocks.hash_at(common + 1)):
             common += 1
         local_work = _chain_work_since(_blocks, common)
         try:
@@ -3514,7 +3663,7 @@ def _sync_from(peer_url: str, http: Any = None, upstream: bool = False) -> dict[
         if theirs[0] == ours[0] != float("inf") and len(remote) > common + 1:
             # One sealer, two blocks at one height: queue the evidence (phase 4).
             _file_double_seal_locked(_blocks[common + 1], remote[common + 1],
-                                     _blocks[common]["hash"], remote[common]["hash"])
+                                     _blocks.hash_at(common), remote.hash_at(common))
         better_rank = (remote_work == local_work and common < local_height and len(remote) > common + 1
                        and local_height - common <= RANK_REORG_BLOCKS
                        and ours[0] != float("inf") and theirs < ours)
@@ -3544,19 +3693,22 @@ def _sync_from(peer_url: str, http: Any = None, upstream: bool = False) -> dict[
         # under one of this node's own checkpoints, and the whole chain must
         # pass (a failure anywhere refuses it), so the anchor is safe to use here.
         anchor = checkpoint_anchor(remote)
-        for i, block in enumerate(remote[1:], start=1):
+        before = remote[:1]  # the peer's blocks before the one being checked
+        for i in range(1, len(remote)):
+            block = remote[i]
             if _dated_too_late(block, now):
                 raise HTTPException(400, f"peer block {block.get('height')} is dated in the future")
-            if not _link_ok(prev_block, block, seen, window, vwindow, remote[:i], disputed, revealed, anchor):
+            if not _link_ok(prev_block, block, seen, window, vwindow, before, disputed, revealed, anchor):
                 if _has_pruned(block) and block.get("height", 0) > anchor:
                     raise HTTPException(
                         400, f"peer pruned the signatures at height {block.get('height')}, and this node has "
                              "no checkpoint at or above it: set CHECKPOINTS, or sync from a node that keeps them")
                 raise HTTPException(400, f"peer chain broken at height {block.get('height')}")
             prev_block = block
+            before.take(remote, i, block)
             window.push_block(block)
             vwindow.push_block(block)
-        old = list(_blocks)
+        old = _blocks[:]
         held = dict(_held)  # running self-pay jobs keep their reservations
         pools = _pools_locked()
         _blocks.clear()
@@ -3580,6 +3732,7 @@ def _sync_from(peer_url: str, http: Any = None, upstream: bool = False) -> dict[
             _mempool.pop(txid, None)
             _held[txid] = (tx, exp, gw)
         _rewrite_log_locked()
+        _lookup_locked("")
     if PRUNE_PROOFS:
         prune_proofs()
     with _chain_lock:
@@ -3816,7 +3969,7 @@ def _rank_fork_wins(url: str, http: Any = None) -> bool:
         return False
     with _chain_lock:
         def ours_at(h: int) -> str | None:
-            return _blocks[h]["hash"] if 0 <= h < len(_blocks) else None
+            return _blocks.hash_at(h) if 0 <= h < len(_blocks) else None
 
         split = next((b for b in theirs if b.get("hash") != ours_at(int(b.get("height", -1)))), None)
         if split is None:
@@ -3958,7 +4111,7 @@ def blocks_announce(body: BlockAnnouncement) -> dict[str, Any]:
     if url not in _known_peer_urls():
         raise HTTPException(403, "not a known peer: add it to SEED_PEERS or /connect to it first")
     with _chain_lock:
-        have = 0 <= body.height < len(_blocks) and _blocks[body.height]["hash"] == body.hash
+        have = 0 <= body.height < len(_blocks) and _blocks.hash_at(body.height) == body.hash
     if have:
         return {"queued": False, "reason": "already held"}
     return {"queued": _queue_sync(url)}

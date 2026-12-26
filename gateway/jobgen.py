@@ -538,9 +538,12 @@ class JobGenerator:
         cap_coins = int(self.cfg.max_coins * ATOMS_PER_COIN)
         bootstrap = self.chain.in_bootstrap()
         dear = [m["id"] for m in models if (m.get("pouw") or {}).get("available")
-                and job_price_atoms(m, self.cfg.max_tokens) > cap_coins]
+                and job_price_atoms(m, self.tokens_for(m["id"])) > cap_coins]
         if dear and not bootstrap:
             # Every job on these would be refused as over budget: leave them out.
+            # Priced at the tokens the job would ask for, not at JOBGEN_MAX_TOKENS:
+            # leaving out a model whose real jobs fit lowers the median work, which
+            # raises the floor until the next model is left out too (2026-12-25).
             log.info("skipping %s: a job costs more than JOBGEN_MAX_COINS (%g)", ", ".join(dear), self.cfg.max_coins)
             models = [m for m in models if m["id"] not in dear]
         targets = self.targets(offers, servable_models(models, self.cfg.model))

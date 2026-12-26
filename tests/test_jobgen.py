@@ -161,6 +161,17 @@ class BudgetTests(unittest.TestCase):
             self.assertEqual(self.sent, [("small", OWN)])
             self.assertEqual(res.outside_waiting, 1)
 
+    def test_the_cap_prices_a_job_at_the_tokens_it_asks_for(self) -> None:
+        # At 100 tokens "small" is over the cap; its answers use 20, so its jobs (24) are under it.
+        from gateway.jobgen import job_price_atoms
+        at = lambda n: job_price_atoms(self.models[[m["id"] for m in self.models].index("small")], n) / HRH  # noqa: E731
+        gen = self.generator([offer("m-own", OWN, "small")], balance=0, max_coins=(at(24) + at(100)) / 2)
+        self.round_after(gen, 60)
+        self.assertEqual(self.sent, [])  # nothing learned yet: priced at the full 100
+        gen.used["small"] = 20.0
+        self.round_after(gen, 60)
+        self.assertEqual((self.sent, self.tokens), ([("small", OWN)], [24]))
+
     def test_outside_budget_follows_the_balance_over_the_runway(self) -> None:
         # 1 job of "small" costs cost["small"]; a balance of 3,600 of them over 1 h is one per second.
         gen = self.generator([offer("m-a", OUT_A, "small")], balance=0)

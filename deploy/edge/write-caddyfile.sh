@@ -33,6 +33,10 @@ BLOCKED_REGIONS="UA-43 UA-40 UA-14 UA-09 US-NY"
 GEO_MSG="This Haruhi gateway is not available in your region."
 
 DOMAIN=${1:?usage: write-caddyfile.sh DOMAIN}
+# Written by setup-failover.sh when a second machine stands by.
+# shellcheck disable=SC1091
+[ -f /etc/haruhi-edge.conf ] && . /etc/haruhi-edge.conf
+STANDBY_WG_IP=${STANDBY_WG_IP:-}
 HOME_WG_IP=${HOME_WG_IP:-10.8.0.2}
 HOME_PORT=${HOME_PORT:-8088}
 CF=/etc/caddy/cloudflare-ranges.txt
@@ -71,6 +75,49 @@ for cc in $(for r in $BLOCKED_REGIONS; do echo "${r%%-*}"; done | sort -u); do
 	}"
 done
 
+proxy_to() {
+  cat <<BLOCK
+		reverse_proxy $1:$HOME_PORT {
+			# One trustworthy visitor IP for that machine's per-IP rate limits.
+			header_up X-Forwarded-For {client_ip}
+			transport http {
+				dial_timeout 5s
+			}
+		}
+BLOCK
+}
+
+# With a standby (setup-failover.sh): failover.py keeps the file `standby`
+# while the standby should serve; Caddy checks for it on every request.
+standby_handles=""
+peer_site=""
+if [ -n "$STANDBY_WG_IP" ]; then
+  standby_handles="	@standby file {
+		root /var/lib/haruhi-edge
+		try_files /standby
+	}
+	@active path /edge/active
+	handle @active {
+		respond @standby \"standby\" 200
+		respond \"main\" 200
+	}
+	handle @standby {
+$(proxy_to "$STANDBY_WG_IP")
+	}"
+  peer_site="
+# The standby's own way to the main machine, whoever serves the public name.
+# Plain HTTP inside the tunnel; the firewall and this matcher let only it in.
+http://:8089 {
+	@peer remote_ip $STANDBY_WG_IP
+	handle @peer {
+$(proxy_to "$HOME_WG_IP")
+	}
+	handle {
+		abort
+	}
+}"
+fi
+
 [ -f /etc/caddy/Caddyfile ] && cp /etc/caddy/Caddyfile /etc/caddy/Caddyfile.bak
 cat > /etc/caddy/Caddyfile <<EOF
 # Haruhi edge: HTTPS for the public, everything forwarded to the home box.
@@ -94,19 +141,15 @@ $geo_handles
 	handle /edge/geo {
 		respond "country={header.CF-IPCountry} region={header.CF-Region-Code}" 200
 	}
+$standby_handles
 	handle {
-		reverse_proxy $HOME_WG_IP:$HOME_PORT {
-			# One trustworthy visitor IP for the home box's per-IP rate limits.
-			header_up X-Forwarded-For {client_ip}
-			transport http {
-				dial_timeout 5s
-			}
-		}
+$(proxy_to "$HOME_WG_IP")
 	}
 	handle_errors {
 		respond "Haruhi gateway is temporarily unreachable. Miners: keep running, you will reconnect on your own." 503
 	}
 }
+$peer_site
 EOF
 
 if ! caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1; then

@@ -5,9 +5,10 @@
 #   cp .env.example .env            # keys
 #   docker compose up -d --build
 #
-# Only one port is published, and only on the WireGuard address (WG_IP):
-# the home Caddy, which enforces the public allowlist (../caddy/routes.caddy).
-# Nothing listens on your LAN or your router's public IP.
+# Only the home Caddy is published, on the WireGuard address (WG_IP): it
+# enforces the public allowlist (../caddy/routes.caddy). BIND_IP2 publishes the
+# same routes on one more address, such as a LAN one, so a second node of yours
+# can sync when the VPS is down. Nothing listens on your router's public IP.
 name: haruhi
 
 # Only chain builds the image; the other services reuse its tag. If every
@@ -20,6 +21,14 @@ x-node: &node
     driver: json-file
     options: { max-size: "20m", max-file: "5" }
 
+# Calls to other operators leave through the edge VPS (deploy/edge/forward-proxy.sh)
+# when EDGE_PROXY is set, so they see its IP, not yours. NO_PROXY is what stays
+# direct: this stack's services, plus your own machines in NO_PROXY_EXTRA.
+x-proxy: &proxy
+  HTTPS_PROXY: ${EDGE_PROXY:-}
+  HTTP_PROXY: ${EDGE_PROXY:-}
+  NO_PROXY: localhost,127.0.0.1,chain,gateway,validator1,validator2,validator3,${NO_PROXY_EXTRA:-}
+
 services:
   chain:
     <<: *node
@@ -28,11 +37,13 @@ services:
       dockerfile: deploy/Dockerfile.node
     command: ["python", "-m", "chain.node"]
     environment:
+      <<: *proxy
       PORT: "8332"
       NETWORK: ${NETWORK:-testnet}
       POUW_MAGIC: ${POUW_MAGIC:?set POUW_MAGIC in .env}
       PEER_ID: ${PEER_ID:-haruhi-seed-1}
       CHAIN_DATA: /data/chain.jsonl.gz
+      UPNP: ${UPNP:-0}   # never ask the router to open a port: the home IP stays private
       ZMQ_BIND: tcp://0.0.0.0:28332
       FEE_REQUIRED_FROM_HEIGHT: ${FEE_REQUIRED_FROM_HEIGHT:-200}
       # Signed work: from this height every job needs the
@@ -85,7 +96,7 @@ services:
   validator1: &validator
     <<: *node
     command: ["python", "-m", "validator.service"]
-    environment: { PORT: "8101", VALIDATOR_WALLET: /data/validator.json, HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}" }
+    environment: { <<: *proxy, PORT: "8101", VALIDATOR_WALLET: /data/validator.json, HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}" }
     volumes: [validator1-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
   # validator2 and validator3 run on the box only with COMPOSE_PROFILES=validators23
   # in .env. Since 2026-12-22 they judge from the second node instead
@@ -94,18 +105,19 @@ services:
   validator2:
     <<: *validator
     profiles: [validators23]
-    environment: { PORT: "8102", VALIDATOR_WALLET: /data/validator.json, HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}" }
+    environment: { <<: *proxy, PORT: "8102", VALIDATOR_WALLET: /data/validator.json, HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}" }
     volumes: [validator2-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
   validator3:
     <<: *validator
     profiles: [validators23]
-    environment: { PORT: "8103", VALIDATOR_WALLET: /data/validator.json, HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}" }
+    environment: { <<: *proxy, PORT: "8103", VALIDATOR_WALLET: /data/validator.json, HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}" }
     volumes: [validator3-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
 
   gateway:
     <<: *node
     command: ["python", "-m", "gateway.app"]
     environment:
+      <<: *proxy
       HARUHI_PASSPHRASE_FILE: ${HARUHI_PASSPHRASE_FILE:-}   # key passphrase (VPS.md "Encrypted keys")
       PORT: "8080"
       POUW_MAGIC: ${POUW_MAGIC}
@@ -352,6 +364,7 @@ services:
       EDGE_WG_IP: ${EDGE_WG_IP:-10.8.0.1}   # trusted proxy in the Caddyfile
     ports:
       - "${WG_IP:-10.8.0.2}:8088:80"
+      - "${BIND_IP2:-127.0.0.2}:8088:80"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ../caddy/routes.caddy:/etc/caddy/routes.caddy:ro

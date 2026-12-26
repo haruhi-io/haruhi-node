@@ -7,6 +7,12 @@
 		trusted_proxies static private_ranges
 		client_ip_headers CF-Connecting-IP
 	}
+	# Edge listener (:8088): your own edge VPS over WireGuard (deploy/edge). It
+	# sets X-Forwarded-For to the visitor's IP; trust only its tunnel address.
+	servers :8088 {
+		trusted_proxies static {$EDGE_WG_IP:10.8.0.1}/32
+		client_ip_headers X-Forwarded-For
+	}
 }
 
 # Plain HTTP on the address compose publishes; the shared public routes.
@@ -24,5 +30,11 @@
 	request_header X-Forwarded-For {client_ip}
 	import /etc/caddy/ratelimit.caddy
 	import /etc/caddy/geoblock.caddy
+	import /etc/caddy/routes.caddy
+}
+
+# Behind your own edge VPS, which does HTTPS and the geo-block.
+:8088 {
+	import /etc/caddy/ratelimit.caddy
 	import /etc/caddy/routes.caddy
 }

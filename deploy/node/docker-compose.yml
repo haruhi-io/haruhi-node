@@ -19,6 +19,14 @@ x-node: &node
     driver: json-file
     options: { max-size: "20m", max-file: "5" }
 
+# Calls to other operators leave through the edge VPS (deploy/edge/forward-proxy.sh)
+# when EDGE_PROXY is set, so they see its IP, not yours. NO_PROXY is what stays
+# direct: this stack's services, plus your own machines in NO_PROXY_EXTRA.
+x-proxy: &proxy
+  HTTPS_PROXY: ${EDGE_PROXY:-}
+  HTTP_PROXY: ${EDGE_PROXY:-}
+  NO_PROXY: localhost,127.0.0.1,chain,gateway,${NO_PROXY_EXTRA:-}
+
 services:
   chain:
     <<: *node
@@ -27,6 +35,7 @@ services:
     # accept if one differs. Refresh after a network upgrade.
     env_file: [consensus.env]
     environment:
+      <<: *proxy
       PORT: "8332"
       CHAIN_DATA: /data/chain.jsonl.gz
       PEER_ID: ${PEER_ID:-haruhi-node}
@@ -56,6 +65,7 @@ services:
     <<: *node
     command: ["python", "-m", "validator.pull"]
     environment:
+      <<: *proxy
       VALIDATOR_WALLET: ${VALIDATOR_WALLET:-/data/validator.json}
       GATEWAY_URL: http://gateway:8080${OTHER_GATEWAYS:+,}${OTHER_GATEWAYS:-}
       HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}"
@@ -68,6 +78,7 @@ services:
     command: ["python", "-m", "gateway.app"]
     env_file: [consensus.env]
     environment:
+      <<: *proxy
       PORT: "8080"
       CHAIN_URL: http://chain:8332
       VALIDATOR_URLS: ""          # validators pull (above); none are pushed to
@@ -105,6 +116,11 @@ services:
       # (FULL-NODE.md "A public gateway behind a tunnel"). Loopback only: it
       # trusts whoever connects to name the visitor.
       - "127.0.0.1:${TUNNEL_PORT:-8091}:8091"
+      # The edge listener, for your own edge VPS over WireGuard (deploy/edge):
+      # EDGE_BIND_IP is this machine's tunnel address. Off (a spare loopback) until set.
+      - "${EDGE_BIND_IP:-127.0.0.3}:${EDGE_PORT:-8088}:8088"
+    environment:
+      EDGE_WG_IP: ${EDGE_WG_IP:-10.8.0.1}   # the only proxy the edge listener trusts
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ../caddy/routes.caddy:/etc/caddy/routes.caddy:ro

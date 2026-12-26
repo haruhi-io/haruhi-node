@@ -21,8 +21,25 @@ miners, users, wallets ──HTTPS──▶ edge VPS (Caddy)  ══WireGuard═
 | Miners, API users, wallets, scanners | **No.** DNS points at the VPS, and miners pull from the gateway, which never calls them |
 | Your VPS provider | Yes, as the far end of the tunnel |
 | Hugging Face | Yes, when the box downloads models |
+| Other operators' nodes and gateways that yours calls | Yes, unless those calls go through the VPS (below) |
+
+**Outgoing calls through the VPS.** A node calls its peers itself (polls, syncs, announcements, gossip), and pull validators call every gateway they judge for. The tunnel only covers what comes in. To send these calls out through the VPS as well:
+
+1. On the VPS: `sudo EDGE_WG_IP=<its tunnel address> ./forward-proxy.sh <tunnel address of each of your machines>` (`deploy/edge`). It installs tinyproxy, listening on the tunnel only. The proxy can't connect to private, tailnet or loopback addresses.
+2. On each machine, in `.env`: `EDGE_PROXY=http://<edge tunnel address>:8888`, and in `NO_PROXY_EXTRA` your own machines' addresses, comma-separated. Then `docker compose up -d`.
+
+With the proxy down those calls fail; they don't go out directly. Set this before adding anyone else's URL to `SEED_PEERS` or `OTHER_GATEWAYS`. The home stack also never asks the router to open a port (`UPNP=0`).
+
+**A second machine of yours on the same VPS:** run `sudo WG_IP=<a free tunnel address> EDGE_WG_IP=<edge's> ./setup-wireguard.sh <VPS IP> <edge public key>` (`deploy/home`) on it, then `sudo ./add-peer.sh <the key it prints> <that address>` on the VPS. The VPS can reach one port there (`HOME_PORT`, 8088). For your nodes to sync when the VPS is down, they need a path between them that doesn't use it: `BIND_IP2` publishes the box's public routes on one more address, such as a LAN one.
 
 Never register a push-mode miner (`/v1/capacity/register`). In that mode the gateway calls out to the miner's address, so the miner sees your IP. It's admin-only for that reason.
+
+**The second machine takes over when the box is down.** With the second machine on the tunnel, running `deploy/node` with `EDGE_BIND_IP` (its tunnel address) and `EDGE_WG_IP`:
+
+1. On the VPS, from `deploy/edge`: `sudo HOME_WG_IP=<box> EDGE_WG_IP=<edge> ./setup-failover.sh <domain> <second machine>`. `failover.py` checks both every 5 s and moves the public gateway after 3 failures in a row, or when the box's chain stays more than 5 blocks behind. It goes back only once the box holds the same tip for a minute and the second machine has no job running (it waits at most 10 minutes for that). `https://<domain>/edge/active` says `main` or `standby`; to hold it by hand, write either word to `/var/lib/haruhi-edge/pin`.
+2. On the second machine, add `http://<edge tunnel address>:8089/chain` to `SEED_PEERS` and use `http://<edge tunnel address>:8089` in `OTHER_GATEWAYS` (and list that address in `NO_PROXY_EXTRA` if you use the proxy). That always leads to the box. The public name leads the second machine back to itself during a takeover, so it would never see the box's blocks when it returns.
+
+Jobs don't move: one running at the switch fails and isn't charged. If the box died in the middle of a paid job, the payer's coins can stay reserved for up to 15 minutes (`PAYMENT_HOLD_S`), then they are free again. The faucet, the tracker and the box's models are offline until it returns.
 
 ### Why a gateway and a VPS, not a direct connection
 
@@ -137,7 +154,7 @@ It pays for its jobs like any user, with self-pay from its own wallet (`JOBGEN_W
 
 To turn it on, add `jobgen` to `COMPOSE_PROFILES` in `.env` (`COMPOSE_PROFILES=miner,jobgen`), then `docker compose up -d --build` and `docker compose logs -f jobgen`. Each round logs how many jobs landed on which miner.
 
-Knobs: `JOBGEN_OWN_ADDRESSES`, `JOBGEN_RUNWAY_HOURS`, `JOBGEN_RESERVE_COINS`, `JOBGEN_WORK_HEADROOM`, `JOBGEN_MIN_TOKENS`, `JOBGEN_JOBS_PER_MINER`, `JOBGEN_MAX_JOBS`, `JOBGEN_MAX_TOKENS` (96), `JOBGEN_MODEL` (default: every live catalogued model; a miner serving several rotates through them), `JOBGEN_MAX_COINS` (the most one job may cost, default 100). From height 200 each job is paid from the generator's wallet, at least the chain's adaptive burn floor times the model's weight. At height 776 a 96-token job cost about 1.6 HRH on TinyLlama and 105 HRH on gpt-oss-120b. Models whose jobs cost more than `JOBGEN_MAX_COINS` are skipped (the log says so); the frontier box sets it to 300. `JOBGEN_LOG_ANSWERS=1` logs every answer the generator gets back, with its miner, model and prompt, for the junk check: `docker compose logs --no-log-prefix jobgen | grep "answer:"`. The prompts are the generator's own, never a user's; leave it off otherwise. Own miners earn the reward plus half of every fee, and the refill timer moves it back, so with the work cap their part of the loop roughly pays for itself; outside miners' part is the budget above.
+Knobs: `JOBGEN_OWN_ADDRESSES`, `JOBGEN_RUNWAY_HOURS`, `JOBGEN_RESERVE_COINS`, `JOBGEN_WORK_HEADROOM`, `JOBGEN_MIN_TOKENS`, `JOBGEN_JOBS_PER_MINER`, `JOBGEN_MAX_JOBS`, `JOBGEN_MAX_TOKENS` (96), `JOBGEN_MODEL` (default: every live catalogued model; a miner serving several rotates through them), `JOBGEN_MAX_COINS` (the most one job may cost, default 100). From height 200 each job is paid from the generator's wallet, at least the chain's adaptive burn floor times the model's weight. At height 776 a 96-token job cost about 1.6 HRH on TinyLlama and 105 HRH on gpt-oss-120b. Models whose jobs cost more than `JOBGEN_MAX_COINS`, at the tokens the generator would ask for, are skipped (the log says so); the frontier box sets it to 300. `JOBGEN_LOG_ANSWERS=1` logs every answer the generator gets back, with its miner, model and prompt, for the junk check: `docker compose logs --no-log-prefix jobgen | grep "answer:"`. The prompts are the generator's own, never a user's; leave it off otherwise. Own miners earn the reward plus half of every fee, and the refill timer moves it back, so with the work cap their part of the loop roughly pays for itself; outside miners' part is the budget above.
 
 ## Funding the job generator
 

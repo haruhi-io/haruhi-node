@@ -6,13 +6,19 @@
 #
 # The home box always dials out, so no port is opened on your router. Only
 # the tunnel subnet goes through it (AllowedIPs = the edge's /32); your normal
-# internet traffic is untouched.
+# internet traffic is untouched. A firewall rule lets the edge reach one port
+# here, HOME_PORT on the tunnel address (and ping), so a compromised VPS can't
+# try this machine's other services or your home network.
+#
+# A second machine: the same script with its own WG_IP (e.g. 10.8.0.3), then
+# deploy/edge/add-peer.sh on the VPS with the key this prints.
 set -euo pipefail
 
 WG_IF=haruhi
 WG_IP=${WG_IP:-10.8.0.2}
 EDGE_WG_IP=${EDGE_WG_IP:-10.8.0.1}
 WG_PORT=${WG_PORT:-51820}
+HOME_PORT=${HOME_PORT:-8088}
 
 [ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
 command -v wg >/dev/null || { apt-get update && apt-get install -y wireguard-tools; }
@@ -33,8 +39,16 @@ EDGE_IP=$1
 EDGE_PUB=$2
 cat > /etc/wireguard/$WG_IF.conf <<EOF
 [Interface]
-Address = $WG_IP/24
+Address = $WG_IP/32
 PrivateKey = $(cat /etc/wireguard/$WG_IF.key)
+# Before Docker's port forwarding (mangle PREROUTING), so no published port slips past.
+PostUp = iptables -w -t mangle -N HARUHI-WG 2>/dev/null || iptables -w -t mangle -F HARUHI-WG
+PostUp = iptables -w -t mangle -A HARUHI-WG -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+PostUp = iptables -w -t mangle -A HARUHI-WG -s $EDGE_WG_IP -d $WG_IP -p icmp --icmp-type echo-request -j RETURN
+PostUp = iptables -w -t mangle -A HARUHI-WG -s $EDGE_WG_IP -d $WG_IP -p tcp --dport $HOME_PORT -j RETURN
+PostUp = iptables -w -t mangle -A HARUHI-WG -j DROP
+PostUp = iptables -w -t mangle -A PREROUTING -i %i -j HARUHI-WG
+PostDown = iptables -w -t mangle -D PREROUTING -i %i -j HARUHI-WG; iptables -w -t mangle -F HARUHI-WG; iptables -w -t mangle -X HARUHI-WG
 
 [Peer]
 # edge VPS
@@ -61,5 +75,6 @@ if ping -c 3 -W 2 "$EDGE_WG_IP" >/dev/null; then
   echo "Tunnel up: $WG_IP <-> $EDGE_WG_IP"
 else
   echo "Tunnel configured, but the edge ($EDGE_WG_IP) doesn't answer yet."
-  echo "Check that the VPS was set up with this box's key: $PUB"
+  echo "Check that the VPS was set up with this machine's key:"
+  echo "  $PUB"
 fi

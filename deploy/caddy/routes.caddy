@@ -16,11 +16,11 @@ request_body {
 # public.
 @chain_read {
 	method GET
-	path /chain/health /chain/blocks /chain/blocks/after /chain/block/* /chain/tx/* /chain/wallet/* /chain/htlc /chain/htlc/* /chain/work/pending /chain/work/committee /chain/work/pool /chain/work/judging /chain/consensus /chain/supply /chain/work/audit_committee /chain/work/job/* /chain/bond/*
+	path /chain/health /chain/blocks /chain/blocks/after /chain/block/* /chain/tx/* /chain/wallet/* /chain/htlc /chain/htlc/* /chain/work/pending /chain/work/committee /chain/work/pool /chain/work/judging /chain/consensus /chain/supply /chain/work/audit_committee /chain/work/job/* /chain/bond/* /chain/drawn /chain/drawn/*
 }
 @chain_send {
 	method POST
-	path /chain/tx/send /chain/bond/send /chain/work/dispute /chain/work/reveal /chain/work/relay /chain/work/hold /chain/work/release /chain/blocks/announce /chain/sync
+	path /chain/tx/send /chain/bond/send /chain/drawn/batch /chain/drawn/proof /chain/work/dispute /chain/work/reveal /chain/work/relay /chain/work/hold /chain/work/release /chain/blocks/announce /chain/sync
 }
 handle @chain_read {
 	uri strip_prefix /chain

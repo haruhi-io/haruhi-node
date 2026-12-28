@@ -196,6 +196,7 @@ def main(argv: list[str] | None = None) -> int:
             print("[miner] the dashboard can't start, so it couldn't be started again from there: mining")
             dashboard.restart_process()
         _start_reveals(worker, chains + [g + "/chain" for g in gateways], stop)
+        _start_drawn(worker, address, data_dir, chains + [g + "/chain" for g in gateways], stop, compute=False)
         print("[miner] stopped from the dashboard: no model loaded, no jobs taken. "
               "Press Start mining there to start again; Ctrl+C to quit")
         stop.wait()
@@ -207,8 +208,9 @@ def main(argv: list[str] | None = None) -> int:
     pull = pulls[0]
     _start_dashboard(dashboard, worker, dashboard.AllPulls(pulls), gateways, chains, address, data_dir,
                      request_restart, model_locked=bool(args.model_path), model_note=model_note)
-    _start_validator(address, data_dir, gateways, stop, worker)
+    _start_validator(address, data_dir, gateways, stop, worker, chains)
     _start_reveals(worker, chains + [g + "/chain" for g in gateways], stop)
+    _start_drawn(worker, address, data_dir, chains + [g + "/chain" for g in gateways], stop)
     print(f"[miner] serving {args.model_id} with {worker.parallel} slots on {len(gateways)} gateway(s); "
           "Ctrl+C to stop")
     extra = [threading.Thread(target=p.run, args=(stop,), name=f"gateway-{i}", daemon=True)
@@ -238,8 +240,38 @@ def _start_reveals(worker, chain_url: list[str], stop: threading.Event) -> None:
     threading.Thread(target=loop, name="reveals", daemon=True).start()
 
 
+def _start_drawn(worker, address: str, data_dir: Path, chains: list[str], stop: threading.Event,
+                 compute: bool = True) -> None:
+    """Compute and check the chain's own jobs while nobody asks for anything
+    (miner/drawn.py). Quiet until the chain opens a round. DRAWN_JOBS=0 turns
+    off the computing; batches already handed in are still revealed, because
+    leaving them would burn their deposits."""
+    from miner.drawn import DrawnWork, ModelRunner
+    from proto.units import ATOMS_PER_COIN
+
+    if os.getenv("DRAWN_JOBS", "1").strip().lower() in ("0", "false", "no", "off"):
+        compute = False
+    try:
+        wallet, key = _local_wallet_for(address, data_dir / "wallet.json"), None
+        if wallet is not None:
+            from haruhi_wallet.store import WalletStore
+
+            store = WalletStore(wallet)
+            key = store.keypair(next(a.label for a in store.accounts if a.address == address))
+        auth = os.getenv("DRAWN_AUTH", "").strip()
+        worker.drawn = DrawnWork(
+            ModelRunner(worker), address, worker.identity, chains, data_dir / "drawn", address_key=key,
+            reg=json.loads(auth) if auth else None, compute=compute,
+            deposit_percent=int(os.getenv("DRAWN_DEPOSIT_PERCENT") or 0),
+            max_deposit_atoms=int(float(os.getenv("DRAWN_MAX_DEPOSIT") or 300) * ATOMS_PER_COIN),
+            disk_bytes=int(float(os.getenv("DRAWN_DISK_GB") or 2) * 10**9))
+        worker.drawn.start(stop)
+    except Exception as exc:  # noqa: BLE001 - never stops the miner from serving people
+        print(f"[miner] the chain's own jobs are off: {type(exc).__name__}: {exc}")
+
+
 def _start_validator(address: str, data_dir: Path, gateways: list[str], stop: threading.Event,
-                     worker=None) -> None:
+                     worker=None, chains: list[str] | None = None) -> None:
     """Judge jobs as `address` when this machine holds its key.
     The chain draws committees from addresses that did recent work, so the
     payout key is the validator key. VALIDATE=0 turns it off."""
@@ -258,7 +290,8 @@ def _start_validator(address: str, data_dir: Path, gateways: list[str], stop: th
     # and an embedding miner recomputes embedding answers (docs/BUILDERS.md).
     ValidatorClient(store.keypair(label), gateways,
                     checker=worker.spot_check if worker is not None else None,
-                    embedder=worker.embed_vectors if worker is not None else None).start(stop)
+                    embedder=worker.embed_vectors if worker is not None else None,
+                    chains=chains).start(stop)
 
 
 def _local_wallet_for(address: str, wallet: Path) -> Path | None:

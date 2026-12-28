@@ -162,9 +162,11 @@ From `SEALERS_FROM_HEIGHT` (off by default; [chain/sealers.py](../chain/sealers.
 From `FEE_REQUIRED_FROM_HEIGHT` on (default 1440), **every job in a block must carry a signed coin payment**:
 
 - A normal transfer **to the job's `payout_address`**. `atoms` go to the miner, and `fee_atoms` are **burned**.
+  - Built, off until `JOB_REFUND_FROM_HEIGHT`: only the burn for the work recorded is burned, and the rest of `fee_atoms` goes back to the payer in the same block (SUPPLY-SIM.md "How the refund is built").
 - `fee_atoms >= burn_floor_per_unit(h) * work_units`, where **`burn_floor_per_unit(h) = ceil(emission(h) / median work units per block over the BURN_FLOOR_WINDOW_BLOCKS (1,440) blocks before h)`** ([chain/burn_floor.py](../chain/burn_floor.py)).
   - Why: someone faking requests at a per-unit burn `b`, against `U` honest units per block, profits only while `b < reward / U`. Measuring `U` from the chain keeps `b` on that line; fake work raises the median it is measured against, so faking breaks even at best. The median (not the mean) means a faker must inflate more than half the window to move it.
   - Empty window slots (a young chain) count as `BURN_FLOOR_WORK_TARGET` (default 1,000 units per block). Each height's floor depends only on earlier blocks, so a node replaying its log or syncing from a peer checks every payment against the same floor.
+  - Built, off until `SUPPLY_PRICE_FROM_HEIGHT`: `emission(h)` here and in the reward of paid jobs is capped so that a day of full blocks costs at most 2% of the coins that exist, and the median falls slowly (SUPPLY-SIM.md "How the price rule is built").
   - Cost: users together burn about one block reward per block. At the bootstrap level that's 0.05 coin per work unit. The reference gateway charges at least the floor plus a 10% tip for the miner (`MINER_TIP_BPS` 1000), times the model's weight. `/work/pending` shows the live floor and median.
 - The payment's txid is stored on the work entry and committed in the block's work root. One payment pays for one job, and it must be in the same block.
 - If the payment fails when the block is sealed (funds spent, bad nonce), the job is dropped and earns nothing. If every job fails, the block still seals without jobs and mints nothing ([BLOCKS-WITHOUT-JOBS.md](BLOCKS-WITHOUT-JOBS.md)).
@@ -231,7 +233,7 @@ From `SIGNED_WORK_FROM_HEIGHT` on (off until a network sets it), the chain no lo
 - *Self-pay jobs:* nothing about who judges, as long as the wallet reads the chain from a node the gateway doesn't control. The wallet picks the job id and sends the chain tip it read as the seed block; both fix the draw, and it refuses to sign for any other seed. The gateway can only refuse the job, and the wallet then goes to another gateway. `--chain` defaults to the gateway's own `/chain` (the wallet says so when it does); then the gateway could lie about the tip, the committee and miners' work. Point it at a node you run for the full guarantee. With `pouw-auto` the gateway still picks the model, which is part of the job.
 - *Relaying answers:* checked by the wallet. `verify_answer` confirms the text hashes to what the miner signed and that the votes come from the chain's committee for that job.
 
-**Consensus settings.** `BOOTSTRAP_VALIDATORS` (a height schedule, `addr,addr` or `H1:addrs;H2:addrs`), `VALIDATOR_WINDOW_BLOCKS`, `COMMITTEE_SEED_MAX_AGE`, `VALIDATOR_CAP_PERCENT`, `MAX_WORK_WEIGHT`, `VALIDATOR_BOND_FROM_HEIGHT`, `VALIDATOR_BOND_ATOMS`, `UNBOND_DELAY_BLOCKS`, `DISPUTE_WINDOW_BLOCKS`, `SLASH_PERCENT` and `VALIDATOR_REWARD_PERCENT`, `SPOT_CHECK_FROM_HEIGHT`, `SPOT_CHECK_PERCENT`, `SPOT_CHECK_POSITIONS`, `SPOT_REVEAL_BLOCKS`, `PAY_HOLD_BLOCKS`, `SPOT_MODEL_PANEL_MIN`, `MINER_BOND_ATOMS`, `FOUNDER_ADDRESSES`, `FOUNDER_CAP_FROM_HEIGHT` and `FOUNDER_CAP_PERCENT` (the founder cap, [validators.md](validators.md)) decide which blocks are valid. Every node must use the same values; rotate bootstrap keys by adding a new height, never by editing the old list.
+**Consensus settings.** `BOOTSTRAP_VALIDATORS` (a height schedule, `addr,addr` or `H1:addrs;H2:addrs`), `VALIDATOR_WINDOW_BLOCKS`, `COMMITTEE_SEED_MAX_AGE`, `VALIDATOR_CAP_PERCENT`, `MAX_WORK_WEIGHT`, `VALIDATOR_BOND_FROM_HEIGHT`, `VALIDATOR_BOND_ATOMS`, `UNBOND_DELAY_BLOCKS`, `DISPUTE_WINDOW_BLOCKS`, `SLASH_PERCENT` and `VALIDATOR_REWARD_PERCENT`, `SPOT_CHECK_FROM_HEIGHT`, `SPOT_RISK_FROM_HEIGHT`, `MODEL_LIST`, `SUPPLY_PRICE_FROM_HEIGHT`, `SUPPLY_PRICE_DAY_BPS`, `PRICE_FALL_HALF_BLOCKS`, `JOB_REFUND_FROM_HEIGHT`, `DRAWN_JOBS_FROM_HEIGHT` and the other `DRAWN_*` settings (DRAWN-JOBS.md), `BLOCK_SPACE_FROM_HEIGHT` with `FEE_ATOMS_PER_KB`, `MAX_SPEND_BYTES`, `MAX_SETTLE_BYTES` and `MAX_JOB_BYTES` ("Block space" below), `SPOT_CHECK_PERCENT`, `SPOT_CHECK_POSITIONS`, `SPOT_REVEAL_BLOCKS`, `PAY_HOLD_BLOCKS`, `SPOT_MODEL_PANEL_MIN`, `MINER_BOND_ATOMS`, `FOUNDER_ADDRESSES`, `FOUNDER_CAP_FROM_HEIGHT` and `FOUNDER_CAP_PERCENT` (the founder cap, [validators.md](validators.md)) decide which blocks are valid. Every node must use the same values; rotate bootstrap keys by adding a new height, never by editing the old list.
 
 **Activating on a running network:** give the bootstrap validators keys (`VALIDATOR_WALLET`, in the compose files), put their addresses in the chain's `BOOTSTRAP_VALIDATORS`, upgrade miners (they must sign receipts), then set `SIGNED_WORK_FROM_HEIGHT` a little above the tip on every node and restart. Blocks below it replay under the old rules.
 
@@ -297,6 +299,36 @@ Rules for pruned blocks:
 Pruning is one way for that node. Someone who wants to verify every signature from genesis needs a node that kept them, so run at least one node with `PRUNE_PROOFS` unset (the home box). What a pruning node trusts is exactly what a checkpoint already means: the history up to it is the agreed one.
 
 **Still one block producer.** Every node seals its own queued work. Fork choice prefers the chain with more work since the split, takes a longer chain that only adds to ours, and refuses a fork with the same work ([BLOCKS-WITHOUT-JOBS.md](BLOCKS-WITHOUT-JOBS.md) "Why fork choice had to change"). That stops a free run of blocks without jobs from replacing real ones. It doesn't decide who may seal which height, so two sealers would still each keep their own chain. That is fine while one sealer runs the network and other nodes only follow, and it must be solved before independent operators seal blocks.
+
+### Block space
+
+Built 2026-12-28, off until `BLOCK_SPACE_FROM_HEIGHT` is set ([chain/space.py](../chain/space.py), `tests/test_block_space.py`). Without it the least fee is `MIN_TX_FEE_ATOMS` (0.00001 HRH) whatever the size, and filling every block costs about 16 HRH a day.
+
+**The fee goes by size:** `FEE_ATOMS_PER_KB` (0.001 HRH) for each 1,000 bytes of canonical JSON, so about 0.011 HRH for a transfer. It applies to transfers, swap locks, deposits, and swap claims, releases and refunds. `/work/pending` states `transfer_fee_atoms`, a fee that is enough for the largest of them (0.012 HRH). Two exceptions:
+
+- A transfer that pays for a job owes only the old minimum. It burns for its job, and a fee by size would make small jobs dearer.
+- A swap locked before the rule started can be settled at the old minimum. A new lock must hold more than `transfer_fee_atoms`, or nothing would be left after settling it.
+
+**A block has room for three things, each counted on its own,** so filling one can't squeeze out another:
+
+| | Room in a block | About |
+|---|---|---|
+| Transfers, swap locks, deposits | 1 MB | 90 transfers a minute |
+| Swap claims, releases, refunds | 1 MB | |
+| Jobs, with the transfers that pay for them | 4 MB | 70 jobs a minute |
+
+- What pays most for its size goes first; the rest waits. One address's own transactions keep their order. Claims go before releases and refunds, because a claim has a deadline.
+- A job that doesn't fit waits with its payment, and so does whatever its payer sent after it. After `COMMITTEE_SEED_MAX_AGE` blocks a waiting job is too old and is dropped: its payer isn't charged and its miner isn't paid.
+- The rooms and the fees decide which blocks are valid. The order doesn't.
+- Reveals, disputes and the chain's own jobs aren't counted; their own rules limit them.
+
+| Filling it all day | Before | With the rule |
+|---|---|---|
+| Transfers | 17 GB for 16 HRH | 1.4 GB for 1,440 HRH |
+| Swap settlements | in the same 17 GB | 1.4 GB for 1,440 HRH, and each needs a lock |
+| Jobs | up to about 80 GB, at the price of the jobs | 5.8 GB, at the price of the jobs |
+
+**What stays weak:** with a price that follows the supply, small jobs are cheap while few coins exist. By calculation, filling the job room with small jobs paid to oneself would cost roughly 94 HRH a day at 6,600 HRH in existence. Each one still needs the validators' votes.
 
 ## Settlement flow
 

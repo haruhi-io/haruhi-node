@@ -21,11 +21,12 @@ import httpx
 from proto.schemas import InferenceJob, JobResult
 from proto.validator_auth import sign_headers
 from validator.judge import JudgeValidator
+from validator.watch import JobWatch
 
 
 class ValidatorClient:
     def __init__(self, keypair, gateways: list[str], wait_s: float = 25.0, http: Any = None, log=print,
-                 checker=None, embedder=None) -> None:
+                 checker=None, embedder=None, chains: list[str] | None = None) -> None:
         self.keypair = keypair
         # checker: the miner's own model, to recompute logits in spot checks;
         # embedder: its embedding model, to recompute embedding answers
@@ -35,6 +36,10 @@ class ValidatorClient:
         self.wait_s = wait_s
         self.http = http or httpx.Client()
         self.log = log
+        # Starts spot checks of the jobs judged here (validator/watch.py), reading
+        # `chains` and every gateway's own chain node.
+        self.watch = JobWatch(self.judge, self.gateways,
+                              list(chains or []) + [g + "/chain" for g in self.gateways], self.http, log)
         self.votes_sent = 0
         self.last_error: str | None = None
 
@@ -63,6 +68,7 @@ class ValidatorClient:
             vote = self.judge.audit(job, result, beneficiary)
         else:
             vote = self.judge.evaluate(job, result)
+            self.watch.remember(job, result)
         r = self._post(gateway, "/v1/validator/vote",
                        {"task_id": task["task_id"], "vote": vote.model_dump() if vote is not None else None}, 30)
         if r.status_code == 200:
@@ -88,5 +94,8 @@ class ValidatorClient:
         for t in threads:
             t.start()
             time.sleep(0.1)
+        watcher = threading.Thread(target=self.watch.run, args=(stop,), name="spot-watch", daemon=True)
+        watcher.start()
+        threads.append(watcher)
         self.log(f"[validator] judging as {self.address} on {len(self.gateways)} gateway(s)")
         return threads

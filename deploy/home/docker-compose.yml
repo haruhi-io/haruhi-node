@@ -60,6 +60,13 @@ services:
       # logit trace. Needs signed work, and miners on a build that records
       # traces. MINER_BOND_ATOMS > 0 makes mining need a deposit (default: none).
       SPOT_CHECK_FROM_HEIGHT: ${SPOT_CHECK_FROM_HEIGHT:-1000000000000}
+      # From this height the share of a miner's jobs that is checked follows its
+      # unreleased pay against its deposit (docs/spot-checks.md "Deposits").
+      # Not before SPOT_CHECK_FROM_HEIGHT. Off until set.
+      SPOT_RISK_FROM_HEIGHT: ${SPOT_RISK_FROM_HEIGHT:-1000000000000}
+      # Models the chain records work for: HEIGHT|id=weight,id=weight/embed, a
+      # later list after a `;`. Empty: any model (docs/spot-checks.md "Listed models").
+      MODEL_LIST: "${MODEL_LIST:-}"
       # Ranked sealers and the seed chain (docs/pouw.md "Who seals"). Off until
       # set. This node seals with the key in SEALER_WALLET (it prints the key
       # at start) for each address in SEALER_AUTH, entries from
@@ -90,6 +97,24 @@ services:
       BURN_FLOOR_ADAPTIVE_FROM_HEIGHT: ${BURN_FLOOR_ADAPTIVE_FROM_HEIGHT:-0}
       # Reward by work (docs/tokenomics.md): on a chain that predates it, the first height past the tip.
       REWARD_BY_WORK_FROM_HEIGHT: ${REWARD_BY_WORK_FROM_HEIGHT:-0}
+      # A price that follows the supply (docs/SUPPLY-SIM.md): after this height a day
+      # of full blocks costs at most SUPPLY_PRICE_DAY_BPS / 10,000 of the coins that
+      # exist. Off until set. Set BURN_FLOOR_WINDOW_BLOCKS=10080 (7 days) with it.
+      SUPPLY_PRICE_FROM_HEIGHT: ${SUPPLY_PRICE_FROM_HEIGHT:-1000000000000}
+      SUPPLY_PRICE_DAY_BPS: ${SUPPLY_PRICE_DAY_BPS:-200}
+      PRICE_FALL_HALF_BLOCKS: ${PRICE_FALL_HALF_BLOCKS:-43200}
+      BURN_FLOOR_WINDOW_BLOCKS: ${BURN_FLOOR_WINDOW_BLOCKS:-1440}
+      # From this height the burn a job didn't use goes back to its payer. Off until set.
+      JOB_REFUND_FROM_HEIGHT: ${JOB_REFUND_FROM_HEIGHT:-1000000000000}
+      # The chain's own jobs (docs/DRAWN-JOBS.md). Off until set.
+      # The model as "HEIGHT|model_id=sha256 of its file".
+      DRAWN_JOBS_FROM_HEIGHT: ${DRAWN_JOBS_FROM_HEIGHT:-1000000000000}
+      DRAWN_JOBS_MODEL: ${DRAWN_JOBS_MODEL:-}
+      # Our own checkers of the first weeks, addresses with commas. Without one, and with
+      # fewer than three others, nothing is decided and nobody is paid.
+      DRAWN_START_CHECKERS: "${DRAWN_START_CHECKERS:-}"
+      # Fees by size and limited blocks. Off until set.
+      BLOCK_SPACE_FROM_HEIGHT: ${BLOCK_SPACE_FROM_HEIGHT:-1000000000000}
       RPC_PASSWORD: ${RPC_PASSWORD:?set RPC_PASSWORD in .env}
     volumes: [chain-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
 

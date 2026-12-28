@@ -21,6 +21,10 @@ chunks alongside them).
 Thread safety: only the engine thread touches the llama.cpp context.
 Callers block on `submit()` from any thread.
 
+Background requests (the chain's own jobs, miner/drawn.py) use slots nobody
+needs: they stand still while a real request runs, and give up their slot when
+one has none.
+
 Traced jobs (`generate(..., job_seed=...)`) are sampled by the public rule in
 proto/trace.py and record the top logits at every position, so the work can
 be spot-checked. `logits_after(tokens)` returns the model's logits after a
@@ -33,6 +37,7 @@ import ctypes
 import queue
 import random
 import threading
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -44,6 +49,10 @@ from proto.trace import MASK_PENALTY, TOP_K, Trace, pick_token
 
 class EngineClosed(RuntimeError):
     pass
+
+
+class Preempted(RuntimeError):
+    """A background request gave its slot to a real one. Ask again."""
 
 
 class GrammarError(ValueError):
@@ -132,6 +141,9 @@ class _Req:
     on_text: Callable[[str], None] | None = None  # called with the text so far after each token
     grammar: str = ""  # GBNF the answer must follow (JSON mode), "" for none
     mask: GrammarMask | None = None  # traced + grammar: engine-side state
+    background: bool = False  # only runs while no other request does
+    no_end: bool = False  # exactly max_tokens tokens: end-of-text is penalised like a forbidden token
+    preempted: bool = False
 
 
 class BatchEngine:
@@ -167,7 +179,10 @@ class BatchEngine:
         self.vocab = L.llama_model_get_vocab(llm.model)
         self.n_vocab = L.llama_vocab_n_tokens(self.vocab)
         self.batch = L.llama_batch_init(n_batch, 0, 1)
+        self.not_end = np.array([not L.llama_vocab_is_eog(self.vocab, t) for t in range(self.n_vocab)], dtype=bool)
         self._inbox: queue.Queue[_Req | None] = queue.Queue()
+        self._waiting: deque[_Req] = deque()  # engine thread only: taken from the inbox, no slot yet
+        self._idle: deque[_Req] = deque()  # the same, background requests
         self._free = list(range(n_parallel))
         self._active: list[_Req] = []
         self._closed = False
@@ -200,12 +215,19 @@ class BatchEngine:
         timeout: float | None = None,
         on_text: Callable[[str], None] | None = None,
         grammar: str = "",
+        background: bool = False,
+        no_end: bool = False,
     ) -> _Req:
         """Like submit(), returning the finished request: `.text`, `.out`
         (token ids) and, with `job_seed`, `.trace`. `on_text(text_so_far)` is
         called from the engine thread after each token: keep it quick.
         `grammar`: GBNF the answer must follow; with `job_seed` it is applied
-        by MASK_PENALTY (proto/trace.py), so the trace can still be checked."""
+        by MASK_PENALTY (proto/trace.py), so the trace can still be checked.
+        `no_end` (with `job_seed`): exactly `max_tokens` tokens, by penalising
+        end-of-text the same way. `background`: runs only while nothing else
+        does, and raises Preempted if a real request needs its slot."""
+        if no_end and (job_seed is None or len(tokens) + max_tokens > self.n_ctx_per_seq):
+            raise ValueError("an answer of fixed length needs a job seed and room for all of it")
         req = _Req(
             tokens=list(tokens),
             max_tokens=max(1, int(max_tokens)),
@@ -216,6 +238,8 @@ class BatchEngine:
             trace=Trace() if job_seed is not None else None,
             on_text=on_text,
             grammar=grammar,
+            background=background,
+            no_end=no_end,
         )
         return self._run(req, timeout)
 
@@ -249,12 +273,12 @@ class BatchEngine:
         return self._run(req, timeout).logits
 
     def logits_at(self, tokens: list[int], generated: list[int], positions: list[int],
-                  timeout: float | None = None) -> dict[int, np.ndarray]:
+                  timeout: float | None = None, background: bool = False) -> dict[int, np.ndarray]:
         """The logits a miner had when it chose `generated[p]`, for each p in
         `positions`, in one replay of the job up to the last of them."""
         last = max(positions)
         req = _Req(tokens=list(tokens), max_tokens=1, temperature=0.0, stop=[], seed=0, probe=True,
-                   forced=list(generated[:last]), capture_at=set(int(p) for p in positions))
+                   forced=list(generated[:last]), capture_at=set(int(p) for p in positions), background=background)
         if len(req.tokens) + len(req.forced) + 1 > self.n_ctx_per_seq:
             raise ValueError("sequence is longer than this miner's context")
         return self._run(req, timeout).captured
@@ -266,9 +290,13 @@ class BatchEngine:
             raise ValueError("empty prompt")
         if len(req.tokens) + 1 > self.n_ctx_per_seq:
             raise ValueError(f"prompt is {len(req.tokens)} tokens; this miner's context is {self.n_ctx_per_seq}")
+        if not all(0 <= t < self.n_vocab for t in req.tokens + req.forced):
+            raise ValueError("a token that is not in the model's vocabulary")  # one would fail everyone's step
         self._inbox.put(req)
         if not req.done.wait(timeout):
             raise TimeoutError("generation timed out")
+        if req.preempted:
+            raise Preempted("a real request needed the slot")
         if req.error:
             raise RuntimeError(req.error)
         return req
@@ -302,27 +330,42 @@ class BatchEngine:
         return chain
 
     def _admit(self, block: bool) -> bool:
-        """Move waiting requests into free slots. Returns False on shutdown."""
-        while self._free:
+        """Move waiting requests into free slots, real ones first: one may
+        take a background request's slot. Returns False on shutdown."""
+        running = True
+        while True:
             try:
-                req = self._inbox.get(block=block and not self._active)
+                req = self._inbox.get(block=block and not (self._active or self._waiting or self._idle))
             except queue.Empty:
-                return True
+                break
             if req is None:
-                return False
-            try:
-                req.sampler = None if (req.probe or req.job_seed is not None) else self._make_sampler(req)
-                if req.grammar and req.job_seed is not None:
-                    req.mask = GrammarMask(self.vocab, self.n_vocab, req.grammar)
-            except GrammarError as exc:
-                req.error = str(exc)
-                req.done.set()
-                continue
-            req.seq = self._free.pop(0)
-            L.llama_memory_seq_rm(self.mem, req.seq, -1, -1)
-            self._active.append(req)
-            block = False
-        return True
+                running = False
+                break
+            (self._idle if req.background else self._waiting).append(req)
+        while self._waiting:
+            if not self._free:
+                low = next((r for r in reversed(self._active) if r.background), None)
+                if low is None:
+                    break
+                low.preempted = True
+                self._finish(low)
+            self._start(self._waiting.popleft())
+        while self._idle and self._free and all(r.background for r in self._active):
+            self._start(self._idle.popleft())
+        return running
+
+    def _start(self, req: _Req) -> None:
+        try:
+            req.sampler = None if (req.probe or req.job_seed is not None) else self._make_sampler(req)
+            if req.grammar and req.job_seed is not None:
+                req.mask = GrammarMask(self.vocab, self.n_vocab, req.grammar)
+        except GrammarError as exc:
+            req.error = str(exc)
+            req.done.set()
+            return
+        req.seq = self._free.pop(0)
+        L.llama_memory_seq_rm(self.mem, req.seq, -1, -1)
+        self._active.append(req)
 
     def _logits(self, idx: int) -> np.ndarray:
         """This step's logits for batch output `idx` (a view; copy to keep)."""
@@ -364,16 +407,18 @@ class BatchEngine:
                 running = self._admit(block=True)
             if not self._active:
                 continue
+            # Background requests stand still while a real one runs.
+            turn = [r for r in self._active if not r.background] or list(self._active)
             # 1. one token for every request that is generating
             n = 0
-            for r in self._active:
+            for r in turn:
                 r.logit_idx = -1
                 if r.fed == len(r.tokens) and r.out:
                     self._add(n, r.out[-1], len(r.tokens) + len(r.out) - 1, r.seq, True)
                     r.logit_idx = n
                     n += 1
             # 2. fill the rest with prompt chunks
-            for r in self._active:
+            for r in turn:
                 if r.fed >= len(r.tokens) or n >= self.n_batch:
                     continue
                 take = min(len(r.tokens) - r.fed, self.n_batch - n)
@@ -389,11 +434,11 @@ class BatchEngine:
             rc = L.llama_decode(self.ctx, self.batch)
             self.steps += 1
             if rc != 0:
-                for r in list(self._active):
+                for r in turn:
                     self._finish(r, f"llama_decode failed ({rc})")
                 continue
             # 3. sample and check for the end
-            for r in list(self._active):
+            for r in turn:
                 if r.logit_idx < 0:
                     continue
                 if r.probe:
@@ -409,6 +454,8 @@ class BatchEngine:
                     arr = self._logits(r.logit_idx)
                     if r.mask is not None:
                         arr = penalize(arr, r.mask.allowed())
+                    if r.no_end:
+                        arr = penalize(arr, self.not_end)
                     ids, logits = self._top(arr)
                     tok = pick_token(ids, logits, r.temperature, r.job_seed, len(r.out))
                     if r.mask is not None:
@@ -425,6 +472,10 @@ class BatchEngine:
                     self._finish(r)
                     continue
                 r.out.append(tok)
+                if r.no_end:  # nobody reads the text
+                    if len(r.out) >= r.max_tokens:
+                        self._finish(r)
+                    continue
                 r.text = self.llm.detokenize(r.out).decode("utf-8", errors="ignore")
                 hit = next((s for s in r.stop if s in r.text), None)
                 if hit is not None:
@@ -438,6 +489,9 @@ class BatchEngine:
                     except Exception:  # noqa: BLE001 - a listener never stops generation
                         r.on_text = None
         # drain anything left in the inbox
+        for req in [*self._waiting, *self._idle]:
+            req.error = "engine closed"
+            req.done.set()
         while True:
             try:
                 req = self._inbox.get_nowait()

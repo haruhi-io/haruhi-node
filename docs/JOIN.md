@@ -102,7 +102,7 @@ The top of the dashboard is an **Ask** box. It pays for a question from your pay
 2. Press **Get price**. The gateway picks a miner and quotes the exact price; nothing is signed yet. The quote is held for about 100 seconds.
 3. Press **Pay & ask**. Your wallet signs that exact payment, and the answer appears with what you paid, which miner answered, and whether its proof checked out. Validators check the answer first: if they reject it, nothing is charged.
 
-You pay for the full answer length you chose, even when the answer is shorter, so pick the shortest length that fits. One question runs at a time.
+You pay for the full answer length you chose. If the answer is shorter, the unused part of the burn comes back to your wallet, but the miner's part doesn't, so pick the shortest length that fits. One question runs at a time.
 
 **How long an answer takes.** Answers don't stream yet: the page shows the whole answer once validators have checked it. Measured on the testnet in December 2026, asked from a home miner and answered on a 12-core workstation:
 
@@ -143,7 +143,7 @@ Under the payout wallet, the **Send coins** box moves coins from your payout add
 2. Press **Review**. The page shows the amount, the fee, the total that leaves your wallet and what is left. Nothing is signed yet.
 3. Press **Send now**. Your wallet signs exactly what you reviewed. The transfer goes into the next block, and the page links it on the block explorer.
 
-A transfer can't be undone, so check the address. Each one burns the chain's small fee (0.00001 HRH). The page checks that the address belongs to the network your miner is on. It refuses an address it can't read, your own address, and an amount above what your wallet holds, counting payments already on their way out.
+A transfer can't be undone, so check the address. Each one burns the chain's fee, which goes by size: 0.012 HRH covers any transfer. The page checks that the address belongs to the network your miner is on. It refuses an address it can't read, your own address, and an amount above what your wallet holds, counting payments already on their way out.
 
 Sends are signed with the same key as the Ask box: if the Ask box can pay, the Send box can send. They don't count against the spending limits: those only cap questions. A send is refused while a question is running, because that question's payment holds your wallet's next transaction. `-e ASK=0` turns sending off too.
 
@@ -183,6 +183,9 @@ Add any of these to the `docker run` command as `-e NAME=value`. The model, thre
 | `MINER_ADDRESS` | (new wallet) | Pay rewards to this `testhrh1…` address |
 | `DASHBOARD` | 1 | Set to 0 to turn the dashboard off |
 | `ASK` | 1 | Set to 0 to turn the Ask box (paying for questions from this wallet) off |
+| `DRAWN_JOBS` | 1 | Set to 0 to not compute the chain's own jobs while idle |
+| `DRAWN_DEPOSIT_PERCENT` | 0 | How much of your free coins may be locked per round for the chain's own jobs. About 2.5 rounds overlap |
+| `DRAWN_MAX_DEPOSIT` | 300 | The most HRH locked per round |
 | `ASK_WALLET` | (empty) | Wallet file holding the payout key, for the Ask box when `MINER_ADDRESS` comes from another wallet. You can also pick the file on the dashboard |
 
 ## Check your balance
@@ -237,6 +240,19 @@ The prebuilt Windows `llama-cpp-python` from the index above uses AVX-512 instru
    The build takes several minutes. These flags suit any CPU with AVX2 (Intel Haswell or newer, any AMD Ryzen). To check yours, look up its model name, shown under **Settings > System > About**.
 
 The miner makes its key files in `data\miner\` readable only by your Windows account and SYSTEM. Key files from a miner older than 2026-12-19 keep the folder's normal permissions until they are next written, so keep the repository folder inside your own user folder.
+
+## The chain's own jobs: what your miner does when nobody asks
+
+New coins come from jobs the chain draws up itself, 10% of every block's scheduled reward. Once an hour it draws short jobs for TinyLlama. Miners compute them while no request is waiting, hand them in, and a few are picked at random, checked by other machines and paid.
+
+- **It uses your whole processor whenever the miner is idle.** On a home PC you will notice it: fans, heat, power. Set `N_THREADS` to fewer threads to leave room, or `DRAWN_JOBS=0` to turn these jobs off. Real requests always go first.
+- **You need no coins to start.** Your miner solves a puzzle instead (about 5 to 55 minutes of one processor thread) and can win one paid job a round.
+- **With a deposit you can win more.** This is off until you turn it on with `DRAWN_DEPOSIT_PERCENT`, because it locks coins. Honest answers get the deposit back with the pay. An answer that fails the check, or that your miner doesn't show in time, **loses its deposit**. That includes a computer that is switched off or loses its connection after handing in.
+- **Before you shut down,** press **Stop mining** and wait until the dashboard says no checks are left.
+- Miners whose answers passed are drawn to check others, and earn 5% of what they check.
+- Only a miner running TinyLlama takes part for now.
+
+**In plain terms: at the start, one checker of ours has a say on every one of these jobs,** and nothing is paid while it is offline. The prompts, answers and verdicts are public, so anyone with the model can recheck them.
 
 ## Judge other miners' work
 

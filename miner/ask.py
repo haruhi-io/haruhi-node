@@ -66,6 +66,7 @@ from typing import Any, Callable
 import httpx
 
 from proto.units import ATOMS_PER_COIN, hrh
+from wallet.fees import transfer_fee
 
 LIMITS_FILE = "ask.json"
 WALLET_CHOICE_FILE = "ask_wallet.json"   # {"path": ..., "copy": bool}: the picked key file
@@ -761,7 +762,7 @@ class AskService:
         try:
             w = client.get(f"{chain}/work/pending")
             w.raise_for_status()
-            fee = int(w.json().get("min_tx_fee_atoms") or DEFAULT_FEE_ATOMS)
+            fee = transfer_fee(w.json())
         except Exception:  # noqa: BLE001 - the chain's default; it refuses a fee too low anyway
             fee = DEFAULT_FEE_ATOMS
         return {"balance": balance, "pending": pending, "nonce": next_nonce, "fee": fee,

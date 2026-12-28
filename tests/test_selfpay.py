@@ -52,10 +52,11 @@ class _ChainEnv(unittest.TestCase):
         _reset()
         chain_node._held.clear()
         chain_node.AUTO_SEAL = False
-        self._old = (chain_node.FEE_REQUIRED_FROM_HEIGHT, chain_node.BURN_FLOOR_WORK_TARGET,
-                     chain_node.MAX_WORK_PER_BLOCK)
-        chain_node.FEE_REQUIRED_FROM_HEIGHT = 2
-        chain_node.BURN_FLOOR_WORK_TARGET = 500_000_000  # floor = 10 atoms/unit near height 1
+        self.keep(chain_node, "FEE_REQUIRED_FROM_HEIGHT", 2)
+        self.keep(chain_node, "BURN_FLOOR_WORK_TARGET", 500_000_000)  # floor = 10 atoms/unit near height 1
+        # Not changed here, but a subclass may set it: register the restore so
+        # it unwinds with the rest, in order.
+        self.keep(chain_node, "MAX_WORK_PER_BLOCK", chain_node.MAX_WORK_PER_BLOCK)
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.store = WalletStore(Path(self.tmp.name) / "w.json")
         self.payer = self.store.create("payer").address
@@ -64,9 +65,21 @@ class _ChainEnv(unittest.TestCase):
         self.assertIsNotNone(chain_node.seal_block(now=tip_time() + INTERVAL))
         self.funded = chain_node._balances[self.payer]
 
+    def keep(self, target, name: str, value) -> None:
+        """Set a module constant for this test and put the old value back after.
+
+        The restore is a cleanup, not part of tearDown, because a subclass may
+        patch the same constant on top (SpaceEnv.set, which uses mock.patch and
+        addCleanup). Cleanups run after tearDown and unwind last-in-first-out,
+        so the patch's stop restores the value set here and this restore then
+        puts the real one back. Restoring in tearDown instead ran *before* that
+        stop, which then re-applied the test's value to the module for the rest
+        of the process -- every later test that mined unpaid work got 402.
+        """
+        self.addCleanup(setattr, target, name, getattr(target, name))
+        setattr(target, name, value)
+
     def tearDown(self) -> None:
-        (chain_node.FEE_REQUIRED_FROM_HEIGHT, chain_node.BURN_FLOOR_WORK_TARGET,
-         chain_node.MAX_WORK_PER_BLOCK) = self._old
         _reset()
         chain_node._held.clear()
         self.tmp.cleanup()
@@ -77,6 +90,37 @@ class _ChainEnv(unittest.TestCase):
             keypair=self.store.keypair("payer"), from_address=self.payer, to_address=to,
             atoms=atoms, fee_atoms=burn, nonce=nonce, job_commitment=commitment,
         )
+
+
+class ConstantRestoreTests(unittest.TestCase):
+    """_ChainEnv must leave the chain module's constants as it found them.
+
+    The restores used to run in tearDown, which unittest calls *before* the
+    cleanups a subclass registers through mock.patch. The patch's stop then put
+    the test's value back after the restore, and it stayed in the module for
+    the rest of the process: 66 later tests failed with 402 payment required,
+    and each passed on its own. This is cheap insurance that the ordering
+    stays right -- it fails if anyone moves the restores back into tearDown.
+    """
+
+    WATCHED = ("FEE_REQUIRED_FROM_HEIGHT", "BURN_FLOOR_WORK_TARGET", "MAX_WORK_PER_BLOCK")
+
+    def test_a_subclass_patching_on_top_of_the_env_leaks_nothing(self) -> None:
+        class Env(_ChainEnv):
+            def setUp(self) -> None:
+                super().setUp()
+                # What SpaceEnv.set does: patch a constant the env already set.
+                patch = mock.patch.object(chain_node, "FEE_REQUIRED_FROM_HEIGHT", 10**12)
+                patch.start()
+                self.addCleanup(patch.stop)
+
+            def runTest(self) -> None:
+                """The env's setUp and tearDown are what this exercises."""
+
+        before = {n: getattr(chain_node, n) for n in self.WATCHED}
+        result = Env().run()
+        self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
+        self.assertEqual({n: getattr(chain_node, n) for n in self.WATCHED}, before)
 
 
 class TransferBindingTests(unittest.TestCase):

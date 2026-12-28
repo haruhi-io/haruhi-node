@@ -26,7 +26,7 @@ from gateway.chain_client import ChainSubmitError
 from gateway.market import AUTO_MODEL, CapacityMarket
 from gateway.payer import PaymentError, min_charge_for, quoted_floor, split_charge
 from proto.units import hrh
-from gateway.orchestrator import CommitteeUnavailable, ModelMismatchError, Orchestrator, ReceiptError
+from gateway.orchestrator import CheckRefused, CommitteeUnavailable, ModelMismatchError, Orchestrator, ReceiptError
 from gateway.pull import AuthError, PullMiners
 from gateway.selfpay import OutsideValidators, PreparedJob, PreparedJobs, SelfPayError
 from gateway.validators import ValidatorAuthError, ValidatorPool, as_dict as task_dict
@@ -38,7 +38,7 @@ from proto.capacity import CapacityOffer, QuoteRequest
 from proto.chat import ChatError, decode_output, job_prompt, parse_chat
 from proto.schemas import (
     ChatCompletionRequest, ChatMessage, InferenceJob, JobResult, billable_units, canonical_job_params,
-    job_accepted, job_kind_accepted,
+    job_accepted, job_kind_accepted, priority_memo,
 )
 from haruhi_wallet.address import is_valid_address
 from haruhi_wallet.tx import TransferTx
@@ -143,6 +143,7 @@ outside_validators = OutsideValidators()  # SELF_PAY_MIN_OUTSIDE_VALIDATORS (gat
 validator_pool = ValidatorPool()
 miner_poll_limit = KeyedLimiter(MINER_POLL_RATE_PER_MIN)
 validator_poll_limit = KeyedLimiter(VALIDATOR_POLL_RATE_PER_MIN)
+validator_check_limit = KeyedLimiter(int(os.getenv("VALIDATOR_CHECK_RATE_PER_MIN", "120")))
 
 
 def _limit(limiter: KeyedLimiter, key: str, what: str) -> None:
@@ -349,13 +350,19 @@ def list_models() -> dict[str, Any]:
     model can cost: the chain's burn floor times the model's work weight."""
     market.reload_registry()
     market.refresh_offers()
+    if orchestrator.chain.enabled:
+        try:
+            market.listed = orchestrator.chain.model_list()
+        except Exception:  # noqa: BLE001 - chain unreachable: keep the last list
+            pass
     avail = market.availability()
     auto = market.match(AUTO_MODEL, 256)
     # Least a request can pay per 1,000 output tokens of a weight-1 model.
     floor_1k = None
     if orchestrator.chain.enabled:
         try:
-            floor_1k = min_charge_for(quoted_floor(orchestrator.chain.burn_rules()[0]), 1000)
+            floor_1k = min_charge_for(quoted_floor(orchestrator.chain.burn_rules()[0]), 1000,
+                                      match_per_unit=orchestrator.chain.matching_tip())
         except Exception:  # noqa: BLE001 - chain unreachable: list models without prices
             floor_1k = None
     data: list[dict[str, Any]] = [
@@ -371,6 +378,7 @@ def list_models() -> dict[str, Any]:
         }
     ]
     for m in market.list_models():
+        weight = (market.listed or {}).get(m.model_id, m.work_weight)
         data.append(
             {
                 "id": m.model_id,
@@ -382,9 +390,9 @@ def list_models() -> dict[str, Any]:
                     "min_ram_gb": m.min_ram_gb,
                     "sharding": m.sharding,
                     "description": m.description,
-                    "work_weight": m.work_weight,
+                    "work_weight": weight,
                     "min_price_atoms_per_1k_tokens": (
-                        (floor_1k * billable_units(m.job_kind, 1000, m.work_weight) // 1000) if floor_1k else None),
+                        (floor_1k * billable_units(m.job_kind, 1000, weight) // 1000) if floor_1k else None),
                     # "text" models chat; "embed" models take embedding jobs.
                     "job_kind": m.job_kind,
                     # How it writes tool calls; null: it can't take `tools`.
@@ -759,6 +767,34 @@ async def validator_vote(request: Request) -> dict[str, Any]:
     return {"ok": True}
 
 
+class ValidatorCheckBody(BaseModel):
+    job: dict[str, Any]  # with `prompt` empty; `sealed_prompt` once the panel's keys are known
+    output_text: str
+    sealed_keys: dict[str, str] = Field(default_factory=dict)  # the prompt's key, sealed to each panel member
+
+
+@app.post("/v1/validator/check", tags=[TAG_VALIDATORS], summary="Bring a spot check of a job you judged")
+async def validator_check(request: Request) -> dict[str, Any]:
+    """For a validator whose vote is in the job, whichever gateway had it:
+    puts the miner's on-chain reveal to the panel the chain draws. Answers
+    `{state}`: `keys` (send the prompt sealed to these), `running` (ask again)
+    or `done` (the panel's signed votes). 409 means not yet."""
+    import asyncio
+
+    address, body = await _validator(request)
+    _limit(validator_check_limit, address, "validator key")
+    try:
+        req = ValidatorCheckBody.model_validate_json(body)
+        job = InferenceJob.model_validate(req.job)
+        return await asyncio.to_thread(orchestrator.judge_check, address, job, req.output_text, req.sealed_keys)
+    except CheckRefused as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=503, detail="the chain node isn't answering") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 # ------------------------------------------------------------- self-pay
 
 
@@ -844,6 +880,12 @@ def prepare_job(body: PrepareJobRequest) -> dict[str, Any]:
     be what you agreed to pay. Then send it to `POST /v1/jobs/{job_id}/run`
     within `expires_at`.
 
+    The price covers the longest answer `max_tokens` allows. Where the chain
+    gives back what a job didn't use, the answer's `returned_atoms` says how
+    much of the burn went back to your address. A job that jumps the queue
+    then has a `memo` to sign too: it names the priority, which is never
+    given back.
+
     No key or account is needed: the payment is the authorisation."""
     if not USE_MARKET or not orchestrator.chain.enabled:
         raise _self_pay_error(503, "self_pay_unavailable", "this gateway is not connected to a chain")
@@ -888,9 +930,10 @@ def prepare_job(body: PrepareJobRequest) -> dict[str, Any]:
     try:
         chain_floor, min_fee = orchestrator.chain.burn_rules()
         # Quote over the floor, so a block sealed while the job runs doesn't void it.
-        floor = quoted_floor(chain_floor)
+        floor, match = quoted_floor(chain_floor), orchestrator.chain.matching_tip()
         spendable, nonce = orchestrator.chain.account(body.payer_address)
         bootstrap = orchestrator.chain.in_bootstrap()
+        market.listed = orchestrator.chain.model_list()
     except httpx.HTTPError as exc:
         raise _self_pay_error(503, "chain_unreachable", f"cannot read the chain: {exc}") from exc
     if not bootstrap and (short := outside_validators.shortfall(orchestrator.chain)):
@@ -901,7 +944,7 @@ def prepare_job(body: PrepareJobRequest) -> dict[str, Any]:
     market.refresh_offers()
     q = market.match(requested, body.max_tokens, budget, assign=True, require_payout=True,
                      require_sealing=sealed, miner_address=body.miner_address,
-                     floor_atoms=min_charge_for(floor, units), job_kind=body.job_kind, tools=wants_tools)
+                     floor_atoms=min_charge_for(floor, units, match_per_unit=match), job_kind=body.job_kind, tools=wants_tools)
     if not q.matched:
         raise HTTPException(
             status_code=_ERROR_STATUS.get(q.error, 503),
@@ -920,7 +963,7 @@ def prepare_job(body: PrepareJobRequest) -> dict[str, Any]:
         raise _self_pay_error(400, "tools_unsupported", f"{q.model_id} can't call tools; models with a "
                               "tool_format in GET /v1/models can")
     units = billable_units(body.job_kind, body.max_tokens, q.work_weight)  # the most work the job can count as
-    charge = max(q.quote_atoms, min_charge_for(floor, units))
+    charge = max(q.quote_atoms, min_charge_for(floor, units, match_per_unit=match))
     priority = max(body.priority_atoms, int((body.priority_coins or 0) * ATOMS_PER_COIN))
     to_miner, burn = split_charge(charge + priority, units, floor, extra_burn=priority)
     burn = max(burn, min_fee)  # every transfer burns at least the chain's minimum fee
@@ -929,6 +972,10 @@ def prepare_job(body: PrepareJobRequest) -> dict[str, Any]:
         # Before FEE_REQUIRED_FROM_HEIGHT nobody holds coins and the chain takes
         # unpaid work: this job is free, and its run sends no payment.
         to_miner = burn = total = priority = 0
+    try:
+        memo = priority_memo(priority) if priority and orchestrator.chain.returns_unused_burn() else ""
+    except httpx.HTTPError as exc:
+        raise _self_pay_error(503, "chain_unreachable", f"cannot read the chain: {exc}") from exc
     if budget is not None and total > budget:
         raise _self_pay_error(402, "over_budget", f"this request costs {hrh(total)}; your budget is {hrh(budget)}")
     if spendable < total:
@@ -962,7 +1009,7 @@ def prepare_job(body: PrepareJobRequest) -> dict[str, Any]:
     p = PreparedJob(
         job=job, payer_address=body.payer_address, payout_address=q.payout_address,
         miner_endpoint=q.endpoint, quote=q, to_miner_atoms=to_miner, burn_atoms=burn,
-        nonce=nonce, expires_at=time.time() + prepared.ttl_s, bootstrap=bootstrap,
+        nonce=nonce, expires_at=time.time() + prepared.ttl_s, bootstrap=bootstrap, memo=memo,
     )
     try:
         prepared.add(p)
@@ -994,6 +1041,8 @@ def prepare_job(body: PrepareJobRequest) -> dict[str, Any]:
             "priority_atoms": priority,
             "work_units_max": units,
             "burn_floor_per_unit": floor,
+            # Above 0: the tip is raised to what the chain's own jobs pay for the same computing.
+            "matching_tip_per_unit": match,
         },
         "payment": p.payment_request(),
         "bootstrap": bootstrap,
@@ -1083,6 +1132,15 @@ def _run_streamed(job_id: str, body: RunJobRequest) -> Response:
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+def _returned(payment: TransferTx | None) -> int:
+    """Atoms of `payment` the chain gives back because the job used less than
+    it was paid for (0 where it doesn't). The chain works it out again for the
+    block the job lands in; that is nearly always the next one."""
+    got = (orchestrator.last_chain_submit or {}).get("returned") or {}
+    # last_chain_submit may already be another job's: only this payment's counts.
+    return int(got.get("atoms", 0)) if payment is not None and got.get("txid") == payment.txid else 0
+
+
 def _run_prepared(job_id: str, body: RunJobRequest, on_text=None) -> ChatCompletionResponse:
     try:
         p = prepared.claim(job_id, body.payment)
@@ -1164,11 +1222,13 @@ def _run_prepared(job_id: str, body: RunJobRequest, on_text=None) -> ChatComplet
             )
         settled = True  # the chain took the work and the payment; the hold is used up
         orchestrator.queue_spot_check(p.job, result, p.miner_endpoint or None, _spot_beneficiary())
+        back = _returned(body.payment)
         return _completion(p.job, result, attestation, p.quote.requested_model or p.job.model_id,
-                           p.quote, p.burn_atoms, p.to_miner_atoms,
+                           p.quote, p.burn_atoms - back, p.to_miner_atoms,
                            {"paid_by": None if p.bootstrap else p.payer_address,
                             "payment_txid": body.payment.txid if body.payment else None,
-                            "charged_atoms": p.charge_atoms, "bootstrap": p.bootstrap})
+                            "charged_atoms": p.charge_atoms - back, "returned_atoms": back,
+                            "bootstrap": p.bootstrap})
     finally:
         if held and not settled and body.payment is not None:
             orchestrator.chain.release(body.payment.txid, gateway_identity)  # free the payer's coins now

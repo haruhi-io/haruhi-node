@@ -58,6 +58,7 @@ class PreparedJob:
     nonce: int
     expires_at: float
     running: bool = False
+    memo: str = ""  # proto.schemas.priority_memo, where the chain gives back unused burn
     bootstrap: bool = False  # unpaid: the chain is still before FEE_REQUIRED_FROM_HEIGHT
 
     @property
@@ -75,6 +76,7 @@ class PreparedJob:
             "fee_atoms": self.burn_atoms,
             "nonce": self.nonce,
             "job_commitment": self.job.commitment(),
+            **({"memo": self.memo} if self.memo else {}),
         }
 
     def check_payment(self, tx: TransferTx | None) -> None:
@@ -91,6 +93,10 @@ class PreparedJob:
             if getattr(tx, k) != want[k]:
                 raise SelfPayError(400, "payment_mismatch",
                                    f"payment {k} is {getattr(tx, k)!r}; this job needs {want[k]!r}")
+        if self.memo and tx.memo != self.memo:
+            # Without it the chain would give the priority back.
+            raise SelfPayError(400, "payment_mismatch",
+                               f"payment memo is {tx.memo!r}; this job needs {self.memo!r} (update your wallet)")
         check = verify_transfer(tx)
         if not check.ok:
             raise SelfPayError(400, "bad_payment", f"payment is not a valid signed transfer: {check.error}")

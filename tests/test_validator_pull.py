@@ -72,7 +72,7 @@ class MainTests(unittest.TestCase):
             made = []
 
             class FakeClient:
-                def __init__(self, kp, gateways):
+                def __init__(self, kp, gateways, chains=None):
                     made.append(gateways)
 
                 def start(self, stop):

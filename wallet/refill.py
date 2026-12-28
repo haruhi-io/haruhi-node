@@ -33,6 +33,7 @@ from typing import Any
 from haruhi_wallet.keys import Keypair
 from haruhi_wallet.store import WalletStore
 from haruhi_wallet.tx import build_signed_transfer
+from wallet.fees import transfer_fee
 
 ATOMS_PER_COIN = 100_000_000
 FUNDING_LABEL = "jobgen"
@@ -218,7 +219,7 @@ def main() -> None:
     keep_atoms = int(round(keep * ATOMS_PER_COIN))
     nonce = int(_get(f"{chain}/wallet/nonce/{miner.address}")["next_nonce"])
     kp = Keypair(miner.private_key_hex, miner.public_key_hex)
-    fee = int(_get(f"{chain}/work/pending").get("min_tx_fee_atoms", 1000))
+    fee = transfer_fee(_get(f"{chain}/work/pending"))
     faucet = os.environ.get("FAUCET_ADDRESS", "").strip()
     if faucet and faucet != miner.address:
         target = int(round(float(os.environ.get("FAUCET_TARGET_COINS") or "500") * ATOMS_PER_COIN))

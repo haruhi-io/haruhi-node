@@ -79,6 +79,8 @@ ran. That is the third kind:
        the miner is slashed the same way, half going to the checker.
   Panel members without the model abstain, so a model few validators hold
   can't be convicted at step 3 (steps 1 and 2 still bite).
+  From SPOT_RISK_FROM_HEIGHT the share of a miner's jobs that is selected
+  follows what it has at stake (`risk_bps`) instead of a flat percentage.
   With MINER_BOND_ATOMS > 0, a miner must hold that much deposit to mine at
   all (off by default: a new miner has no coins yet).
 
@@ -95,7 +97,11 @@ ran. That is the third kind:
   without the model abstain. A model that only one operator runs has nobody
   else who could recompute it; steps 1 and 2 and the held pay still apply.
 
-**Consensus settings.** BOOTSTRAP_VALIDATORS, VALIDATOR_WINDOW_BLOCKS,
+**Listed models.** MODEL_LIST names the models whose work the chain records,
+with the weight of each (`listed_models`). Any miner can claim any model id,
+and a model nobody else holds can't be recomputed. Empty: every model.
+
+**Consensus settings.** MODEL_LIST, SPOT_RISK_FROM_HEIGHT, BOOTSTRAP_VALIDATORS, VALIDATOR_WINDOW_BLOCKS,
 COMMITTEE_SEED_MAX_AGE, VALIDATOR_CAP_PERCENT, MAX_WORK_WEIGHT,
 VALIDATOR_BOND_FROM_HEIGHT, VALIDATOR_BOND_ATOMS, UNBOND_DELAY_BLOCKS,
 DISPUTE_WINDOW_BLOCKS, SLASH_PERCENT, VALIDATOR_REWARD_PERCENT,
@@ -125,6 +131,7 @@ import json
 import os
 from collections import deque
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 from chain.sealers import SealerBook, draw_seed
@@ -132,7 +139,7 @@ from proto.chat import embed_units
 from proto.draw import weighted_rank
 from proto.schemas import canonical_job_params, job_accepted, job_inner_commitment
 from proto.signing import reveal_signed_ok
-from proto.trace import MAX_TRACE_TOKENS, TOP_K, challenge_positions, check_reveal, selected
+from proto.trace import MAX_TRACE_TOKENS, TOP_K, challenge_positions, check_reveal, selected, selected_bps
 from haruhi_wallet.keys import PUBLIC_KEY_HEX, SIGNATURE_HEX
 from proto.signing import (
     audit_message,
@@ -170,6 +177,8 @@ SPOT_CHECK_POSITIONS = int(os.getenv("SPOT_CHECK_POSITIONS", "8"))  # positions 
 # Blocks a miner's earnings for a job stay unspendable (and forfeitable).
 # Longer than the reveal window, so a silent miner's pay is still there to take.
 PAY_HOLD_BLOCKS = int(os.getenv("PAY_HOLD_BLOCKS", "60"))
+# From this height the check rate follows the pay at risk (risk_bps); SPOT_CHECK_PERCENT is then its floor.
+SPOT_RISK_FROM_HEIGHT = int(os.getenv("SPOT_RISK_FROM_HEIGHT", str(10**12)))
 # Fewest other validators that mined a model for its spot panels to be drawn from them alone.
 SPOT_MODEL_PANEL_MIN = int(os.getenv("SPOT_MODEL_PANEL_MIN", "3"))
 # Deposit a miner's payout address must hold to mine (0 = none needed).
@@ -187,6 +196,43 @@ def _schedule(raw: str) -> list[tuple[int, list[str]]]:
         start, _, addrs = part.rpartition(":") if ":" in part.split(",")[0] else ("0", ":", part)
         out.append((int(start or 0), [a.strip() for a in addrs.split(",") if a.strip()]))
     return out
+
+
+@lru_cache(maxsize=8)
+def parse_model_list(raw: str) -> tuple[tuple[int, dict[str, tuple[str, int]]], ...]:
+    """MODEL_LIST: `H|id=weight,id=weight/embed;H2|...`, each list replacing the
+    one before it from its height. A `|` and not a `:`, because ids may hold one
+    (`sha256:<hash>`). ValueError if malformed."""
+    out: list[tuple[int, dict[str, tuple[str, int]]]] = []
+    for part in filter(None, (p.strip() for p in raw.split(";"))):
+        start, sep, models = part.partition("|")
+        if not sep:
+            raise ValueError(f"MODEL_LIST: {part!r} has no height (H|id=weight,...)")
+        listed: dict[str, tuple[str, int]] = {}
+        for item in filter(None, (m.strip() for m in models.split(","))):
+            model_id, sep, spec = item.rpartition("=")
+            weight, _, kind = spec.partition("/")
+            kind = kind or "text"
+            if not sep or not model_id or model_id in listed or kind not in ("text", "embed") \
+                    or not 1 <= int(weight) <= MAX_WORK_WEIGHT:
+                raise ValueError(f"MODEL_LIST: bad entry {item!r}")
+            listed[model_id] = (kind, int(weight))
+        if not listed or int(start) < 0 or (out and int(start) <= out[-1][0]):
+            raise ValueError(f"MODEL_LIST: {part!r} is empty or its height isn't past the one before")
+        out.append((int(start), listed))
+    return tuple(out)
+
+
+def listed_models(height: int) -> dict[str, tuple[str, int]] | None:
+    """model id -> (job kind, weight) for jobs seeded at `height`; None: any model."""
+    current = None
+    for start, listed in parse_model_list(os.getenv("MODEL_LIST", "").strip()):
+        if start <= height:
+            current = listed
+    return current
+
+
+parse_model_list(os.getenv("MODEL_LIST", "").strip())  # a malformed list stops the node at start
 
 
 def bootstrap_validators(height: int = 0) -> list[str]:
@@ -594,12 +640,20 @@ def verify_proof(entry: dict[str, Any], committee: Committee | None) -> str:
         # Fail closed: a kind with no rules here is refused, so adding one to
         # ACCEPTED_JOB_KINDS can't arrive without its own unit cap.
         units, tokens = int(entry["work_units"]), int(entry["tokens_generated"])
+        max_weight = MAX_WORK_WEIGHT
+        listed = listed_models(int(entry["seed_height"]))
+        if listed is not None:
+            kind, max_weight = listed.get(entry["model_id"], ("", 0))
+            if not kind:
+                return f"{entry['model_id']!r} is not on this network's model list"
+            if kind != entry["job_kind"]:
+                return f"{entry['model_id']!r} is listed for {kind} jobs"
         if entry["job_kind"] == "text":
-            if units > max(1, tokens) * MAX_WORK_WEIGHT:
+            if units > max(1, tokens) * max_weight:
                 return f"{units} work units from {tokens} signed tokens"
         elif entry["job_kind"] == "embed":
             # Embedding tokens count EMBED_TOKENS_PER_UNIT to a unit (docs/BUILDERS.md).
-            if tokens < 1 or units > embed_units(tokens) * MAX_WORK_WEIGHT:
+            if tokens < 1 or units > embed_units(tokens) * max_weight:
                 return f"{units} work units from {tokens} embedded tokens"
         else:
             return f"no work rules for job kind {entry['job_kind']!r}"
@@ -741,10 +795,51 @@ def verify_audit(d: dict[str, Any], entry: dict[str, Any], panel: Committee | No
         return f"malformed dispute: {exc}", []
 
 
-def spot_selected(entry: dict[str, Any], next_block_hash: str) -> bool:
-    """Whether the chain selected this job for a spot check."""
-    return bool(entry.get("trace_root")) and int(entry.get("trace_len") or 0) >= 1 and selected(
-        next_block_hash, entry["job_id"], SPOT_CHECK_PERCENT)
+def risk_bps(held_atoms: int, locked_atoms: int) -> int:
+    """How often a miner's jobs are checked, in hundredths of a percent:
+    held / (held + what one conviction takes of its deposit), rounded up, never
+    under SPOT_CHECK_PERCENT. `held_atoms`: its earnings not yet released, this
+    block's included. Without a deposit every job is checked, so nobody needs
+    one to mine; at this rate a burst of cheated jobs loses more than it earns
+    (docs/spot-checks.md "Deposits")."""
+    floor = SPOT_CHECK_PERCENT * 100
+    held, at_stake = max(0, int(held_atoms)), max(0, int(locked_atoms)) * SLASH_PERCENT // 100
+    if held + at_stake <= 0:
+        return 10_000
+    return min(10_000, max(floor, -(-10_000 * held // (held + at_stake))))
+
+
+def check_rates(block: dict[str, Any]) -> dict[str, int] | None:
+    """payout address -> check rate its block recorded; None before SPOT_RISK_FROM_HEIGHT.
+    ValueError if a block that must record them doesn't: None would mean the flat rate."""
+    if int(block.get("height", 0)) < SPOT_RISK_FROM_HEIGHT:
+        return None
+    rates = block["tx"][0].get("check_bps")
+    if not isinstance(rates, dict):
+        raise ValueError("the block records no check rates")
+    return rates
+
+
+def check_rates_well_formed(block: dict[str, Any], work: list[dict[str, Any]]) -> bool:
+    """One rate for each address paid for work in the block. Whether each is the
+    right one takes the balances, so that is checked when the block is applied."""
+    try:
+        rates = check_rates(block)
+    except ValueError:
+        return False
+    if rates is None:
+        return True  # nothing reads it yet; nodes from before the rule ignore it too
+    return (set(rates) == {e["payout_address"] for e in work}
+            and all(type(r) is int and SPOT_CHECK_PERCENT * 100 <= r <= 10_000 for r in rates.values()))
+
+
+def spot_selected(entry: dict[str, Any], next_block_hash: str, rates: dict[str, int] | None = None) -> bool:
+    """Whether the chain selected this job for a spot check. `rates`: its block's `check_rates`."""
+    if not entry.get("trace_root") or int(entry.get("trace_len") or 0) < 1:
+        return False
+    if rates is not None:
+        return selected_bps(next_block_hash, entry["job_id"], rates[entry["payout_address"]])
+    return selected(next_block_hash, entry["job_id"], SPOT_CHECK_PERCENT)
 
 
 def _number(value: Any) -> float:
@@ -794,9 +889,10 @@ def normalize_reveal(r: Any) -> dict[str, Any]:
     }
 
 
-def verify_reveal(r: dict[str, Any], entry: dict[str, Any], next_block_hash: str) -> str:
+def verify_reveal(r: dict[str, Any], entry: dict[str, Any], next_block_hash: str,
+                  rates: dict[str, int] | None = None) -> str:
     """'' if a (normalized) reveal is the one the chain asked this job's miner for."""
-    if not spot_selected(entry, next_block_hash):
+    if not spot_selected(entry, next_block_hash, rates):
         return "that job was not selected for a spot check"
     p, v = r["params"], r["reveal"]
     if job_inner_commitment(job_id=entry["job_id"], **p) != entry.get("job_inner"):
@@ -817,9 +913,9 @@ def verify_reveal(r: dict[str, Any], entry: dict[str, Any], next_block_hash: str
 
 def unrevealed(block: dict[str, Any], next_block_hash: str, revealed) -> list[list[str]]:
     """[job id, payout address] of each selected job in `block` whose miner never revealed."""
-    work = (block.get("pouw") or {}).get("work") or []
+    work, rates = (block.get("pouw") or {}).get("work") or [], check_rates(block)
     return sorted([e["job_id"], e["payout_address"]] for e in work
-                  if spot_selected(e, next_block_hash) and e["job_id"] not in revealed)
+                  if spot_selected(e, next_block_hash, rates) and e["job_id"] not in revealed)
 
 
 def spot_panel(vw: "ValidatorWindow", pool_height: int, seed_hash: str, entry: dict[str, Any],

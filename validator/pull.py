@@ -67,7 +67,8 @@ def main() -> None:
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
-    clients = [ValidatorClient(kp, gateways) for kp in keypairs]
+    chains = _split(os.getenv("CHAIN_URL", ""))  # besides each gateway's own, to look spot checks up
+    clients = [ValidatorClient(kp, gateways, chains=chains) for kp in keypairs]
     for c in clients:
         c.start(stop)
     while not stop.wait(600):

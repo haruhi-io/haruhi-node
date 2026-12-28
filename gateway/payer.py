@@ -19,6 +19,8 @@ FLOOR_MARGIN_BPS = int(os.getenv("FLOOR_MARGIN_BPS", "300"))
 # payer gives back the coins their job creates. The miner earns that mint
 # from the block reward plus this tip. A miner that asks more keeps the rest.
 MINER_TIP_BPS = int(os.getenv("MINER_TIP_BPS", "1000"))
+# 0: never raise the tip to what the chain's own jobs pay.
+MATCH_DRAWN_PAY = os.getenv("MATCH_DRAWN_PAY", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
 class PaymentError(RuntimeError):
@@ -31,12 +33,15 @@ def quoted_floor(floor_per_unit: int, margin_bps: int | None = None) -> int:
     return -(-int(floor_per_unit) * (10_000 + max(0, bps)) // 10_000)
 
 
-def min_charge_for(floor_per_unit: int, work_units: int, tip_bps: int | None = None) -> int:
+def min_charge_for(floor_per_unit: int, work_units: int, tip_bps: int | None = None, match_per_unit: int = 0) -> int:
     """Smallest price: the burn floor for the work, plus the miner's tip
-    (`tip_bps` of the burn, default MINER_TIP_BPS; at least 1 atom)."""
-    floor = floor_per_unit * max(1, work_units)
+    (`tip_bps` of the burn, default MINER_TIP_BPS; at least 1 atom).
+    `match_per_unit`: the tip per unit at which answering earns a miner as
+    much as the chain's own jobs (docs/DRAWN-JOBS.md); the larger counts."""
+    units = max(1, work_units)
+    floor = floor_per_unit * units
     bps = MINER_TIP_BPS if tip_bps is None else tip_bps
-    return floor + max(1, math.ceil(floor * max(0, bps) / 10_000))
+    return floor + max(1, math.ceil(floor * max(0, bps) / 10_000), int(match_per_unit) * units)
 
 
 def split_charge(charge_atoms: int, work_units: int, floor_per_unit: int,

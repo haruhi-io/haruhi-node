@@ -26,11 +26,13 @@ cd "$(dirname "$0")"
 install -d -m 755 /var/lib/haruhi-edge
 [ "${START_PINNED:-0}" = 1 ] && echo main > /var/lib/haruhi-edge/pin
 
+faucet=$(sed -n 's/^FAUCET_WG_IP=//p' /etc/haruhi-edge.conf 2>/dev/null | tail -1)
 # Read by write-caddyfile.sh too, so rerunning that keeps the standby.
 cat > /etc/haruhi-edge.conf <<CONF
 HOME_WG_IP=$HOME_WG_IP
 HOME_PORT=$HOME_PORT
 STANDBY_WG_IP=$STANDBY
+FAUCET_WG_IP=$faucet
 CONF
 
 install -m 755 failover.py /usr/local/sbin/haruhi-failover

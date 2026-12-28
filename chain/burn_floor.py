@@ -24,6 +24,17 @@ as 0, a quiet day would pull the median to 0 and the floor up to a whole
 block reward per unit. The window also counts every block with work it has
 seen (`work_height`, which the emission schedule and the bootstrap follow)
 and their total work (`total_work`, what fork choice compares).
+
+**A price that follows the supply** (docs/SUPPLY-SIM.md, off until
+SUPPLY_PRICE_FROM_HEIGHT): the window also carries what that rule needs, so a
+block can be checked from the blocks before it alone:
+
+* `exists`: the coins in existence after the last block, as that block states
+  (`exists_atoms` in its coinbase; every node recomputes it when it applies
+  the block and refuses one that is wrong);
+* the work the price is measured against, which falls by at most half in
+  `fall_half` blocks (`reference`). When people can't pay, they ask less; a
+  median that followed at once would raise the price and shut out more of them.
 """
 
 from __future__ import annotations
@@ -31,6 +42,10 @@ from __future__ import annotations
 from bisect import bisect_left, insort
 from collections import deque
 from typing import Any, Iterable
+
+
+HIGH_BITS = 32  # fraction bits, so that a small median falls too
+LN2_MILLIONTHS = 693_147
 
 
 def block_work_units(block: dict[str, Any]) -> int:
@@ -41,8 +56,11 @@ def block_work_units(block: dict[str, Any]) -> int:
 class WorkWindow:
     """Work units of the last `size` blocks, with an O(log n) median."""
 
-    def __init__(self, size: int, blocks: Iterable[dict[str, Any]] = ()) -> None:
+    def __init__(self, size: int, blocks: Iterable[dict[str, Any]] = (), fall_half: int = 0) -> None:
         self.size = max(1, int(size))
+        self.fall_half = max(0, int(fall_half))  # 0: the reference is the median itself
+        self._high = 0  # the slowly falling median, times 2**HIGH_BITS
+        self.exists = 0  # atoms, from the last block that states them
         self._order: deque[int] = deque()
         self._sorted: list[int] = []
         self.work_height = 0  # blocks with work pushed so far, all of them
@@ -61,12 +79,22 @@ class WorkWindow:
     def push_block(self, block: dict[str, Any]) -> None:
         """Count a block. One without work (genesis, or a block that only
         carries transactions) changes nothing."""
-        units = block_work_units(block) if int(block.get("height", 0)) >= 1 else 0
-        if units <= 0:
+        if int(block.get("height", 0)) < 1:
             return
-        self.work_height += 1
-        self.total_work += units
-        self.push(units)
+        units = block_work_units(block)
+        if units > 0:
+            self.work_height += 1
+            self.total_work += units
+            self.push(units)
+        txs = block.get("tx") or []
+        stated = txs[0].get("exists_atoms") if txs else None
+        if type(stated) is int and stated >= 0:  # anything else can stand there while the rule is off
+            self.exists = stated
+        if self.fall_half:  # time passes in blocks without work too
+            self._high -= self._high * LN2_MILLIONTHS // (1_000_000 * self.fall_half)
+            if self.size - len(self._sorted) <= (self.size - 1) // 2:
+                # More than half full: a real median, not the bootstrap value.
+                self._high = max(self._high, self._sorted[(len(self._sorted) - 1) // 2] << HIGH_BITS)
 
     def __len__(self) -> int:
         return len(self._order)
@@ -82,13 +110,28 @@ class WorkWindow:
             return bootstrap
         return self._sorted[rank - missing]
 
+    def reference(self, bootstrap: int) -> int:
+        """The work a block's price is measured against: the median, or what is
+        left of a higher one while that falls."""
+        return max(self.median(bootstrap), self._high >> HIGH_BITS)
+
     def copy(self) -> "WorkWindow":
-        w = WorkWindow(self.size)
+        w = WorkWindow(self.size, fall_half=self.fall_half)
+        w._high, w.exists = self._high, self.exists
         w._order = deque(self._order)
         w._sorted = list(self._sorted)
         w.work_height = self.work_height
         w.total_work = self.total_work
         return w
+
+
+def supply_reward(full_atoms: int, exists_atoms: int, day_bps: int, blocks_per_day: int) -> int:
+    """The reward paid jobs share, and their burn is measured against, when a
+    day of full blocks may cost at most `day_bps` / 10,000 of the coins that
+    exist. Never above the schedule's `full_atoms`. Fewer than one coin counts
+    as one, so the price is never nothing."""
+    share = int(day_bps) * max(int(exists_atoms), 100_000_000) // (10_000 * max(1, int(blocks_per_day)))
+    return max(1, min(int(full_atoms), share))
 
 
 def floor_per_unit(reward_atoms: int, median_units: int) -> int:

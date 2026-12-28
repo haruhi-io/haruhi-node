@@ -74,7 +74,8 @@ class GatewayEnv(_ChainEnv):
             return r
         prepared = r.json()
         pay = check_request(prepared, address=self.payer, messages=HI, model=model,
-                            max_tokens=extra.get("max_tokens", 50), temperature=0.7, max_atoms=10**12)
+                            max_tokens=extra.get("max_tokens", 50), temperature=0.7, max_atoms=10**12,
+                            priority_atoms=extra.get("priority_atoms", 0))
         tx = sign_request(pay, self.store.keypair("payer"))
         return self.client.post(f"/v1/jobs/{prepared['job_id']}/run", json={"payment": tx.model_dump()})
 

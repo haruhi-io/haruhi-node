@@ -143,6 +143,75 @@ class RealEngineTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.eng.submit(list(range(1, 600)), 8)  # longer than n_ctx_per_seq
 
+    def test_an_answer_of_fixed_length_never_ends_early(self) -> None:
+        toks = self.toks("<|user|>\nSay yes.</s>\n<|assistant|>\n")
+        self.assertLess(len(self.eng.generate(toks, 64, temperature=1.0, job_seed=5).out), 64)
+        r = self.eng.generate(toks, 64, temperature=1.0, job_seed=5, no_end=True, background=True)
+        self.assertEqual((len(r.out), len(r.trace)), (64, 64))
+        self.assertTrue(all(self.eng.not_end[t] for t in r.out))
+        root = r.trace.root()
+        self.assertEqual(self.eng.generate(toks, 64, temperature=1.0, job_seed=5, no_end=True).trace.root(), root)
+
+    def test_background_jobs_stand_still_for_a_real_one(self) -> None:
+        toks = self.toks("<|user|>\nTell a story.</s>\n<|assistant|>\n")
+        from miner.batch_engine import Preempted
+
+        done, order = [], []
+
+        def background(i: int) -> None:
+            while True:
+                try:
+                    r = self.eng.generate(toks, 64, temperature=1.0, job_seed=i, no_end=True, background=True)
+                    break
+                except Preempted:
+                    done.append("preempted")
+            order.append("background")
+            done.append(len(r.trace))
+
+        threads = [threading.Thread(target=background, args=(i,)) for i in range(self.eng.n_parallel)]
+        for t in threads:
+            t.start()
+        time.sleep(0.4)  # every slot is taken by now
+        self.eng.submit(toks, 8, temperature=0)
+        order.append("real")
+        for t in threads:
+            t.join(120)
+        self.assertEqual(order[0], "real")
+        self.assertEqual(done.count("preempted"), 1)  # it needed one slot, no more
+        self.assertEqual(done.count(64), self.eng.n_parallel)
+
+    def test_a_token_outside_the_vocabulary_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            self.eng.logits_at([1, 2], [self.eng.n_vocab, 3], [1])
+
+    def test_the_chains_own_jobs_on_a_real_model(self) -> None:
+        """An honest answer passes a replay that shares its batch with others; a made-up one doesn't."""
+        import hashlib
+
+        from miner.drawn import ModelRunner, check_pick
+        from proto import drawn as jobs
+        from proto.trace import toy_trace
+
+        w = MinerWorker(miner_id="m", model_id="tinyllama-1.1b-q4", model_path=str(TINY), require_gguf=True)
+        runner = ModelRunner(w)
+        self.addCleanup(w._engine.close)
+        self.assertTrue(runner.holds(hashlib.sha256(TINY.read_bytes()).hexdigest()))
+        self.assertFalse(runner.holds("ab" * 32))
+        todo = [jobs.job("seed", "someone", i) for i in range(6)]
+        with ThreadPoolExecutor(4) as ex:
+            traces = list(ex.map(lambda j: runner.run(j["prompt"], j["sample_seed"]), todo))
+        roots = [t.root() for t in traces]
+        self.assertTrue(all(len(t) == jobs.JOB_TOKENS for t in traces))
+
+        def verdict(i: int, trace) -> str:
+            r = jobs.make_reveal(0, "someone", i, trace, roots, "picked")
+            return check_pick(runner, "seed", "picked", "someone", i, r, "tinyllama-1.1b-q4")[0]
+
+        with ThreadPoolExecutor(3) as ex:
+            self.assertEqual("".join(ex.map(lambda i: verdict(i, traces[i]), range(6))), "mmmmmm")
+        self.assertEqual(verdict(0, toy_trace("x", jobs.JOB_TOKENS, 1.0, todo[0]["sample_seed"])), "x")
+        self.assertEqual(verdict(0, traces[1]), "x")  # an answer to another job
+
     def test_worker_end_to_end(self) -> None:
         import os
         from unittest import mock

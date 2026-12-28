@@ -12,8 +12,8 @@ from fastapi.testclient import TestClient
 
 import gateway.app as gateway_app
 from chain import node as chain_node
-from gateway.jobgen import (ATOMS_PER_COIN, CANARIES, FIXED, FUNDING_LABEL, Config, JobGenerator,
-                            make_prompt, round_cost_atoms, servable_models)
+from gateway.jobgen import (ATOMS_PER_COIN, CANARIES, FIXED, FUNDING_LABEL,
+                            Config, JobGenerator, RoundResult, make_prompt, round_cost_atoms, servable_models)
 from wallet.refill import one_job_atoms
 from haruhi_wallet.tx import build_signed_transfer
 
@@ -28,28 +28,19 @@ def model(mid: str, nodes: int, available: bool = True) -> dict:
     return {"id": mid, "pouw": {"available": available, "nodes": nodes}}
 
 
-RIGHT = {
-    "What is the capital of France? Answer in one word.": "Paris.",
-    "Name three primary colors.": "Red, yellow and blue.",
-    "Translate 'good morning' into Spanish, French and Japanese.":
-        "Spanish: Buenos días. French: Bonjour. Japanese: おはようございます",
-    "What is 17 times 23? Show the steps briefly.": "17 × 20 = 340, 17 × 3 = 51, so 391.",
-    "Summarize the water cycle in two sentences.":
-        "Water evaporates and condenses into clouds. It falls as precipitation and flows back to the sea.",
-    "What is 12 plus 30? Answer with the number only.": "42",
-    "Spell the word 'stone' backwards.": "e-n-o-t-s",
-    "How many legs does a spider have? Answer with a number.": "8",
-}
-WRONG = {
-    "What is the capital of France? Answer in one word.": "Lyon.",
-    "Name three primary colors.": "Purple.",
-    "Translate 'good morning' into Spanish, French and Japanese.": "Hola, salut, konnichiwa.",
-    "What is 17 times 23? Show the steps briefly.": "17 × 23 = 401",
-    "Summarize the water cycle in two sentences.": "Water is wet. It is blue.",
-    "What is 12 plus 30? Answer with the number only.": "420",
-    "Spell the word 'stone' backwards.": "stone",
-    "How many legs does a spider have? Answer with a number.": "6",
-}
+# As the models start their answers, cut off after about 24 tokens.
+RIGHT = dict(zip(FIXED, (
+    "The capital of France is **Paris**. It is known for the Eiffel Tower, its",
+    "**42**\n\nTo add 12 and 30 by hand, first line up the digits:",
+    "A spider has **eight** legs. It uses them to walk, to",
+    "The three primary colors are red, blue, and yellow. Red is a",
+)))
+WRONG = dict(zip(FIXED, (
+    "The capital of France is Lyon. It is known for its food",
+    "The number is 420. To add them by hand,",
+    "A spider has 6 legs. It uses them to walk",
+    "The primary color is purple. Purple is a",
+)))
 
 
 class CanaryTests(unittest.TestCase):
@@ -230,6 +221,47 @@ class BudgetTests(unittest.TestCase):
         self.assertGreaterEqual(gen.budget, self.cost["small"])  # refunded
         self.assertNotIn("m-a", gen.last_served)  # and it stays first in line
 
+    def test_an_outside_job_costs_the_budget_only_what_it_paid(self) -> None:
+        # Budgeted at the price plus a 50% margin; the margin it didn't use goes back.
+        gen = self.generator([offer("m-a", OUT_A, "small")], balance=0)
+        price = self.cost["small"] * 2 // 3
+        gen.budget = float(self.cost["small"])
+        send = gen.send_job
+
+        def paying(mid, payer, addr="", tokens=None):
+            gen._paid[payer] = price
+            return send(mid, payer, addr, tokens)
+
+        gen.send_job = paying
+        self.round_after(gen, 0)
+        self.assertEqual(self.sent, [("small", OUT_A)])
+        self.assertEqual(gen.budget, self.cost["small"] - price)
+        self.assertIn("m-a", gen.last_served)
+
+    def test_a_failed_job_is_not_refunded_twice(self) -> None:
+        # Signed (so a price is noted), then failed: nothing was charged, the budget is whole again.
+        gen = self.generator([offer("m-a", OUT_A, "small")], balance=0)
+        gen.budget = float(self.cost["small"])
+        gen._paid["jobgen-1"] = self.cost["small"] // 2
+        self.outcome = "failed"
+        self.round_after(gen, 0)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(gen.budget, self.cost["small"])
+
+    def test_savings_survive_a_round_without_the_outside_miner(self) -> None:
+        # After a restart the generator's first round can come before the outside
+        # miner is back. What was saved for its job must still be there.
+        gen = self.generator([offer("m-own", OWN, "small")], balance=int(self.cost["small"] * 0.5))
+        gen.budget = saved = self.cost["small"] * 0.9  # over an hour's worth, under one job
+        self.round_after(gen, 60)
+        self.assertEqual(gen.budget, saved)  # kept, and not grown past the limit either
+
+    def test_an_own_job_leaves_the_outside_budget_alone(self) -> None:
+        gen = self.generator([offer("m-own", OWN, "small")], balance=0)
+        gen._paid["jobgen-1"] = 1
+        self.round_after(gen, 0)
+        self.assertEqual((self.sent, gen.budget), ([("small", OWN)], 0.0))
+
     def test_miners_serving_several_models_rotate(self) -> None:
         gen = self.generator([offer("m-own", OWN, "big", "small")], balance=0)
         seen = set()
@@ -309,6 +341,14 @@ class WorkCapTests(BudgetTests):
         self.assertEqual(pay.call_args.kwargs["max_tokens"], 50)
         self.assertEqual(gen.used, {"small": 33.0})
 
+    def test_a_round_without_a_finished_job_is_tried_again_soon(self) -> None:
+        gen = self.generator([], balance=0, interval_s=600)
+        self.assertEqual(gen.next_wait(RoundResult(sent=1, ok=1), 5.0), 595.0)
+        self.assertEqual(gen.next_wait(RoundResult(sent=1, busy=1), 5.0), 55.0)
+        self.assertEqual(gen.next_wait(RoundResult(), 90.0), 0.0)
+        gen.cfg.interval_s = 30
+        self.assertEqual(gen.next_wait(RoundResult(sent=1, busy=1), 5.0), 25.0)
+
     def test_budget_turns_and_lengths_survive_a_restart(self) -> None:
         import tempfile
         tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -344,6 +384,9 @@ class FundingPaysTests(unittest.TestCase):
 
             def burn_rules(self) -> tuple[int, int]:
                 return (1, 1000)
+
+            def transfer_fee(self) -> int:
+                return 1000
 
             def account(self, address: str) -> tuple[int, int]:
                 return self.bal.get(address, (0, 0))
@@ -488,11 +531,25 @@ class RoundAgainstGatewayTests(GatewayEnv):
         for a in payers:
             self.assertLess(chain_node._balances[a], topped[a])
 
+    def test_the_price_noted_is_what_left_the_paying_account(self) -> None:
+        self.fund()
+        self.gen.run_round()
+        self.seal()
+        accounts = {label: self.store.get(label=label).address for label in (f"{FUNDING_LABEL}-1", f"{FUNDING_LABEL}-2")}
+        before = {label: chain_node._balances[a] for label, a in accounts.items()}
+        res = self.gen.run_round()
+        self.assertEqual(res.ok, 2)
+        noted = dict(self.gen._paid)
+        self.seal()
+        for label, address in accounts.items():
+            self.assertGreater(noted[label], 0)
+            self.assertEqual(before[label] - chain_node._balances[address], noted[label])
+
     def test_wrong_canary_answers_are_counted_per_miner(self) -> None:
         self.fund()
         self.gen.run_round()
         self.seal()
-        france = "What is the capital of France? Answer in one word."
+        france = FIXED[0]
         with mock.patch("gateway.jobgen.make_prompt", return_value=france):
             res = self.gen.run_round()
         self.assertEqual(res.ok, 2)  # the jobs still count as done...

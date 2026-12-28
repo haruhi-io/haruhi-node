@@ -37,6 +37,8 @@ DOMAIN=${1:?usage: write-caddyfile.sh DOMAIN}
 # shellcheck disable=SC1091
 [ -f /etc/haruhi-edge.conf ] && . /etc/haruhi-edge.conf
 STANDBY_WG_IP=${STANDBY_WG_IP:-}
+# The machine that runs the faucet, if it isn't whichever serves the gateway.
+FAUCET_WG_IP=${FAUCET_WG_IP:-}
 HOME_WG_IP=${HOME_WG_IP:-10.8.0.2}
 HOME_PORT=${HOME_PORT:-8088}
 CF=/etc/caddy/cloudflare-ranges.txt
@@ -118,6 +120,14 @@ $(proxy_to "$HOME_WG_IP")
 }"
 fi
 
+faucet_handle=""
+if [ -n "$FAUCET_WG_IP" ]; then
+  faucet_handle="	@faucet path /faucet/*
+	handle @faucet {
+$(proxy_to "$FAUCET_WG_IP")
+	}"
+fi
+
 [ -f /etc/caddy/Caddyfile ] && cp /etc/caddy/Caddyfile /etc/caddy/Caddyfile.bak
 cat > /etc/caddy/Caddyfile <<EOF
 # Haruhi edge: HTTPS for the public, everything forwarded to the home box.
@@ -141,6 +151,7 @@ $geo_handles
 	handle /edge/geo {
 		respond "country={header.CF-IPCountry} region={header.CF-Region-Code}" 200
 	}
+$faucet_handle
 $standby_handles
 	handle {
 $(proxy_to "$HOME_WG_IP")

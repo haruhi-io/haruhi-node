@@ -97,11 +97,128 @@ What this says:
 - **Limits are per model, not global.** TinyLlama's 0.4 / 1.5 fits TinyLlama; one global pair either fails honest 8B miners or lets a cheaper TinyLlama through. So the tolerance belongs in the model's registry entry, with the global value as the fallback. **Built (reset-only, not live yet):** `logit_tolerance` and `logit_mean_tolerance` in a model's entry in `config/model_registry.json` (`proto.trace.model_tolerances`), used by the checking miner; `pouw-cpu-8b` is 3.0 / 1.0, `tinyllama-1.1b-q4` 1.5 / 0.4, and every other model falls back to `LOGIT_TOLERANCE` / `LOGIT_MEAN_TOLERANCE`. The largest-difference limit also bounds the "missing from the candidates" check, so a wider one loosens that too. A model gets its own limits once its batched drift and a cheaper build of it are measured.
 - Caveats: one honest machine, 432 honest positions, one cheaper build. A Q4 build from another quantizer (same size, different weights) is closer still and was not measured.
 
+### TinyLlama on a GPU (2026-12-28)
+
+The testnet box's NVIDIA Quadro K2200 (4 GB, Maxwell, driver 580, llama-cpp-python 0.3.36 built with CUDA 12.8), every layer on the card, against the public miner image on the same box's CPU. 6 prompts, every second position, limits 0.4 / 1.5. Worst position, mean |diff| / largest |diff|:
+
+| Miner | Checker | Both alone | Miner or checker with 3 other jobs, worst case | Positions over |
+|---|---|---|---|---|
+| **GPU** | **CPU** | 0.24 / 0.65 | **0.33 / 0.92** | 0 of 548 |
+| CPU | GPU | 0.24 / 0.65 | 0.35 / 0.92 | 0 of 530 |
+| GPU | the same GPU | 0 / 0 | 0.10 / 0.39 | 0 of 548 |
+
+What this says:
+
+- **An honest GPU miner passes** on TinyLlama, whole model on the card.
+- **The mean has little room:** 0.35 against 0.4. Another card could go over it. The cheaper Q2 build starts at 0.49, so the limit can go up a little, not far; to settle with a second card.
+- **A GPU alone is as repeatable as a CPU alone** (0 / 0 on the same card).
+- The script used to start measuring before the other jobs were in the batch, so its busy figures could come out too low. Fixed for the first row. The other two rows ran before the fix; for the CPU miner alone against the busy GPU, a repeat with the other jobs confirmed in the batch gave 0.24 / 0.65. The CPU tables above also predate the fix.
+
+Repeat it: `N_GPU_LAYERS=99 python scripts/logit_drift.py --model M.gguf --save gpu.json --save-only` with a CUDA build, then `--against gpu.json` on a CPU.
+
+### Qwen3-8B partly on a GPU (2026-12-28)
+
+The same card with 20 of the model's 36 layers on it and the rest on the CPU (4 GB doesn't hold the whole model), limits 1.0 / 3.0. The whole comparison ran twice, the second time with the fixed script and new answers. Worst position, mean |diff| / largest |diff|:
+
+| Miner | Checker | Both alone | Other jobs in the batch, first run | Second run | Positions over, both runs |
+|---|---|---|---|---|---|
+| **GPU + CPU** | **CPU** | 0.46 / 1.18 | **0.80 / 2.40** | 0.47 / 1.56 | 0 of 1,152 |
+| CPU | GPU + CPU | 0.46 / 1.20 | 0.41 / 1.84 | 0.60 / 1.61 | 0 of 1,152 |
+
+What this says:
+
+- **An honest miner with part of the 8B on a GPU passes** at 1.0 / 3.0.
+- **The worst position varies a lot between runs** (0.80 against 0.47), so one run doesn't show the limit. The worst seen leaves a quarter of room.
+- Raising the limits is possible but lets more of a cheaper build's positions through (table above), so it waits for a modern card's figures.
+- Not measured: the whole 8B on a card, and a cheaper build running on a GPU.
+
 **Not measured yet, do before turning it on:**
 
 - **CPUs with AVX-512 or AVX-VNNI, and ARM**, with `logit_drift.py --against` a saved trace.
 - **gpt-oss-120b** (one copy on the network; no second machine holds it) and the paid models' other quantizations.
-- **GPU offload.** Not tried. [MINER.md](MINER.md) welcomes GPU miners and says honest GPU output is paid the same. Once checks are on, a GPU miner's logits are compared with tolerances measured on CPUs, so if GPU drift is larger, an honest GPU miner would be voted a mismatch and slashed. Measure `logit_drift.py --against` with a CUDA build (full and partial offload) before `SPOT_CHECK_FROM_HEIGHT`. If GPU drift doesn't fit, widen the tolerances (if a Q2 build is still caught) or make them per backend. Don't turn checks on in a way that locks GPU miners out.
+- **GPU offload on a modern card,** with the whole 8B on it. Measured so far on one old NVIDIA card only (above). [MINER.md](MINER.md) welcomes GPU miners and says honest GPU output is paid the same. Once checks are on, a GPU miner's logits are compared with tolerances measured on CPUs, so if GPU drift is larger, an honest GPU miner would be voted a mismatch and slashed. Measure `logit_drift.py --against` with a CUDA build (full and partial offload) before `SPOT_CHECK_FROM_HEIGHT`. If GPU drift doesn't fit, widen the tolerances (if a Q2 build is still caught) or make them per backend. Don't turn checks on in a way that locks GPU miners out.
+
+## Deposits: 5% of jobs checked is not enough
+
+Added 2026-12-28. Model: `scripts/sim_deposit.py`. **The rule below is built, off until `SPOT_RISK_FROM_HEIGHT` is set.**
+
+A caught miner loses that block's pay and half its deposit. The other 95% of its cheated jobs are paid, and one deposit stands behind all the jobs it sends before the first is judged. Worst case for us: an honest miner's costs eat all its pay, so a cheat keeps everything it saves, and new addresses are free. The best a cheat can do, in job pays per job (above 0, cheating pays):
+
+| Deposit, in job pays | Smaller build (saves 20%, assumed): 5% checked | Much smaller model (saves 90%, assumed): 5% checked | The same two, checked by exposure |
+|---|---|---|---|
+| 0 | +0.15 | +0.85 | -0.80 / -0.10 |
+| 6 (about 100 HRH at the testnet's 16 a job) | +0.14 | +0.84 | -0.76 / -0.06 |
+| 100 | -0.05 | +0.65 | -0.76 / -0.06 |
+| 500 | -0.85 | -0.15 | -1.25 / -0.55 |
+
+So a fixed deposit works only when it is hundreds of job pays, which locks out anyone new, and switching spot checks on as they stand would not stop a cheat.
+
+**Checked by exposure:** the chance that a job is checked is `held / (held + half the deposit)`, never under 5%, where `held` is the pay of that address not yet released, this job included. The chain already tracks both. Without a deposit every job is checked, so nobody is locked out; a deposit buys fewer checks. Share of an honest miner's jobs recomputed:
+
+| Deposit, in job pays | 1 job's pay held | 5 | 20 | 60 |
+|---|---|---|---|---|
+| 0 | 100% | 100% | 100% | 100% |
+| 34 | 6% | 23% | 54% | 78% |
+| 100 | 5% | 9% | 29% | 55% |
+| 500 | 5% | 5% | 7% | 19% |
+
+What it costs: a check is about as much computing as the job itself, done by validators who hold the model, and each reveal takes chain space (a few kilobytes per position, eight positions). A shorter `PAY_HOLD_BLOCKS` (60; the least is `SPOT_REVEAL_BLOCKS` + 3 = 33) lowers both. 
+
+**How it is built** (`risk_bps`, `check_rates` in [chain/committee.py](../chain/committee.py)): from `SPOT_RISK_FROM_HEIGHT`, which can't be before `SPOT_CHECK_FROM_HEIGHT`, whoever seals a block writes each paid miner's rate into it (`check_bps` in the coinbase, in hundredths of a percent), from the held pay and deposit after the block's own transactions. Every node works the rates out again when it applies the block and refuses one that differs. A deposit being withdrawn still counts, because a slash still takes it. `SPOT_CHECK_PERCENT` is the floor.
+
+Still open:
+
+- **The recompute doesn't start by itself.** The reveal does; the comparison with the model is started by the gateway that routed the job, or by its payer, since they hold the prompt. Since 2026-12-28 the job's judges can start it too: "Starting a check without the gateway" below.
+- **Embedding jobs have no trace,** so they are never selected.
+
+## Listed models
+
+Added 2026-12-28, off until `MODEL_LIST` is set. A job's model id and weight are only what the gateway and miner say, and a model nobody else holds can't be recomputed. `MODEL_LIST` names the models the chain records work for:
+
+```
+MODEL_LIST=0|pouw-cpu-8b=3,tinyllama-1.1b-q4=1,nomic-embed-text-v1.5=1/embed
+```
+
+- `HEIGHT|id=weight,...`, with `/embed` for embedding models. A later list goes after a `;` with its own height and replaces the one before it. It applies by the height a job was started at, so a job already running isn't lost.
+- The chain refuses work on a model that isn't listed, and more work units than the listed weight gives. Without a list it believes any weight up to `MAX_WORK_WEIGHT`.
+- The gateway reads the list from the chain (`models` in `/work/pending`), offers only those models, and refuses the rest before anything is paid.
+- **It doesn't catch a miner that names a listed model and runs a smaller one.** That is what the checks are for. The list makes sure someone can do the check.
+- Listing a model that only one operator holds leaves it uncheckable on its logits, as under Limits.
+- The price is openness: a new model needs a new list on every node.
+
+## Starting a check without the gateway
+
+Added 2026-12-28. **Built the same day, not deployed** (`validator/watch.py`, `judge_check` in `gateway/orchestrator.py`, `POST /v1/validator/check`, `tests/test_judge_checks.py`). It changes no consensus rule, so it needs no reset. It does nothing until the chain selects jobs (`SPOT_CHECK_FROM_HEIGHT`).
+
+**The gap.** A gateway working with a miner simply never starts the check, and if they also made the job, they are its payer. The miner reveals on chain, nobody compares the reveal with the model, and the pay is released.
+
+**Who can start it instead: the job's own judges.** The chain draws them, not the gateway, and they already get the prompt and the answer in order to vote. A job is only recorded once two thirds of them signed "accept", so unless that whole quorum is dishonest, at least one honest judge holds everything a check needs.
+
+1. **Keep.** After voting on a traced job, a judge keeps the prompt and the answer in memory only, and drops them when the chain doesn't select the job, or when its pay is released.
+2. **Watch.** It asks a chain node (`/work/job/{id}`) whether the job was selected, and waits for the miner's reveal. No reveal: nothing to do, the chain slashes the miner.
+3. **Rebuild the receipt from the chain entry,** never use the one it was shown (see below).
+4. **Check it alone first,** if it holds the model: one replay. A match ends it, and nobody else sees the prompt.
+5. **On a mismatch, call the panel** through any gateway: a signed request that runs the existing `spot_check` with the chain's reveal. **The prompt always goes sealed to the panel members' published keys,** so a second gateway never reads it (it does see the answer). The gateway answers at once and the judge asks again for the outcome, because a replay can outlast a web proxy's time limit. The judge files the evidence itself as well. The gateway doesn't pick the panel and can't forge its votes; one that refuses is skipped for the next.
+6. **If fewer than two judges of the job hold the model** (the chain shows who mined it recently), the judges take it to the panel unscreened, one after another in the order they were drawn, a few blocks apart. The panel's signed "match" votes tell the next one to stop.
+
+**Why the receipt must come from the chain.** A judge's vote covers the job and the answer, not the trace commitment. A miner can sign two receipts for one answer, show the judges one and record the other. Tried on the in-memory test chain: with the receipt they were shown, all 7 checkers abstained; with the receipt rebuilt from the chain entry, all 7 said "mismatch" and the chain accepted the dispute. The entry holds every field the receipt signs.
+
+**Limits on abuse.** A gateway runs a judge's request only if that address voted on the job on chain, the chain selected the job, and the reveal is there, and it runs four checks at a time. A check the panel decided isn't run again; an undecided one can be brought once by each judge. A judge keeps at most 2,000 jobs or 64 MB of text, for 6 hours. A false alarm costs the panel a replay and can't convict anyone.
+
+**Sealed prompts.** The judges can decrypt them, so steps 1 to 4 work unchanged. Step 5 lets more validators read that prompt, and the wallet's `--seal` help says so. Step 6 doesn't apply to sealed jobs: an unscreened prompt isn't passed around, so a sealed job none of whose judges holds the model stays unchecked unless its payer brings it.
+
+**Timing.** The miner has 30 blocks to reveal and a check must settle within 60 of the job, so at least about 28 blocks are left for steps 4 to 6.
+
+What it doesn't solve:
+
+- **It still needs one honest gateway** to reach the panel, because validators only connect out to gateways. Today there is only one gateway. Letting chain nodes pass on sealed messages between validators would remove that; it belongs with "the network survives without the gateway".
+- **Checking isn't paid.** A judge that finds a cheat gets half of what is slashed, which is nothing if the miner has no deposit. An honest check earns nothing, so this relies on the default software doing it.
+- **Cost:** every judge that holds the model replays each selected job once: up to 3 replays in a small pool, up to 7 in a large one. With the check rate following the pay at risk, that applies to every job of a miner without a deposit.
+- **A judge that brings a check sits out the panel,** so a model panel needs three other miners of that model.
+- **It can't convict anyone on today's testnet.** On 2026-12-28 the pool held one validator with a deposit, the frontier's own miner, plus the three bootstrap validators, which hold no model. A planted cheat needs at least three other validators that mine the same model and together do two thirds of its work.
+
+- **Only validators that connect out do this** (`python -m validator.pull`, and miners that judge). A push validator (`VALIDATOR_URLS`) doesn't.
+- **Tried with the mock model only.** A run with real models on the testnet comes with the planted cheat.
 
 ## Limits
 
@@ -111,7 +228,7 @@ What this says:
 - **A miner doing more than a third of a model's work can't be convicted on its logits** by the others, because they can't reach two thirds of the work without it. That is the price of the rule that protects it from being framed. Selection, the on-chain reveal, the sampling-rule check and the held pay still apply.
 - **Refunds go to whoever signed the payment,** which is always the user: every job is paid from the asker's own wallet.
 - **Job ids** must be 1 to 128 letters, digits, `.`, `_` or `-`, starting with a letter or digit, or the miner refuses the job and the chain refuses the work: a miner looks its jobs up on the chain by id.
-- **Sealed prompts:** only the payer has the prompt, so only the payer can bring step 6. The chain still demands the reveal.
+- **Sealed prompts:** the gateway can't bring step 6, because it can't read the prompt. The payer can, and so can a judge of the job that holds the model ("Starting a check without the gateway"). The chain demands the reveal either way.
 - **Eight positions per selected job.** A miner that fakes a fraction `f` of its tokens is caught with probability `0.05 x (1 - (1 - f)^8)` per job: 2.8% per job at `f` = 10%, 5% once it fakes most of an answer. Over 100 jobs that is 94% and 99%. Raising `SPOT_CHECK_PERCENT` or `SPOT_CHECK_POSITIONS` costs chain space (a reveal is a few kilobytes per position) and checkers' time.
 - **The end-of-text decision isn't in the trace.** A miner can stop early (and be paid less); it can't change what was emitted.
 - **The one-at-a-time path (`N_PARALLEL=1`) records no trace,** so such a miner refuses traced jobs.

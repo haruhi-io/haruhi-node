@@ -1,5 +1,15 @@
 # Everything on one VPS: Caddy terminates HTTPS and applies the shared routes.
+# Caddy is the edge here -- no proxy in front -- so {client_ip} is the
+# visitor's own address and no trusted_proxies block belongs in this file.
+# Never set client_ip_headers here: that would let a visitor name its own IP.
 {$DOMAIN} {
 	encode gzip
+	# One visitor IP for the gateway (leftmost X-Forwarded-For), replacing
+	# whatever the visitor sent. Without this a client picks its own
+	# X-Forwarded-For and gateway/pull.py's per-IP cap on new miner
+	# identities (PULL_NEW_PER_IP_PER_HOUR) counts a fresh IP every time.
+	request_header X-Forwarded-For {client_ip}
+	# Per-IP limits, the same ones deploy/home applies.
+	import /etc/caddy/ratelimit.caddy
 	import /etc/caddy/routes.caddy
 }

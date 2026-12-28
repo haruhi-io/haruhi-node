@@ -18,6 +18,15 @@ from proto.schemas import Attestation, InferenceJob, JobResult, ValidatorVote, b
 
 VOTE_WAIT_S = float(os.getenv("VOTE_TIMEOUT_S", "30"))
 SPOT_WAIT_S = float(os.getenv("SPOT_TIMEOUT_S", "300"))
+JUDGE_CHECKS_AT_ONCE = int(os.getenv("JUDGE_CHECKS_AT_ONCE", "4"))  # judges' spot checks running at one time
+
+
+class CheckRefused(ValueError):
+    """A judge's spot check this gateway won't run (now): 409 = ask again later."""
+
+    def __init__(self, status: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status = status
 from gateway.validators import VOTE_GRACE_S, PushValidators, ValidatorPool, collect_signed_votes
 from validator.judge import JudgeValidator, quorum_from_votes
 from haruhi_wallet.address import is_valid_address
@@ -83,6 +92,9 @@ class Orchestrator:
         self._spot_queue: list[dict[str, Any]] = []
         self._spot_lock = threading.Lock()
         self._spot_thread: threading.Thread | None = None
+        # Checks brought by a job's own judges (judge_check), by job id.
+        self._judge_checks: dict[str, dict[str, Any]] = {}
+        self._judge_lock = threading.Lock()
         self.spot_stats = {"checked": 0, "matched": 0, "mismatched": 0, "no_reveal": 0, "undecided": 0}
 
     def execute(
@@ -294,12 +306,15 @@ class Orchestrator:
         return out
 
     def spot_check(self, job: InferenceJob, result: JobResult, job_height: int, beneficiary: str,
-                   miner_endpoint: str | None = None, reveal: dict[str, Any] | None = None) -> dict[str, Any]:
+                   miner_endpoint: str | None = None, reveal: dict[str, Any] | None = None,
+                   keep: dict[str, Any] | None = None) -> dict[str, Any]:
         """Have the panel recompute one position of a job's logit trace
         (proto/trace.py) and file the evidence if two thirds find a mismatch.
         `reveal`: the miner's reveal from the chain (jobs the chain selected);
         without one the miner is asked directly. `job` must carry the
-        readable prompt and `result` the miner's signed receipt."""
+        readable prompt, or one sealed to the panel (`result.sealed_keys`),
+        and `result` the miner's signed receipt. `keep`, if given, receives
+        the panel's signed votes and the evidence."""
         from chain.committee import compact_votes
 
         info = self.chain.audit_committee(job_height, job.job_id, beneficiary, kind="spot")
@@ -334,12 +349,84 @@ class Orchestrator:
         out.update(revealed=True, answered=len(votes), matches=len(votes) - len(mismatches),
                    mismatches=len(mismatches), reasons=sorted({v.reason for v in mismatches}),
                    upheld=upheld, model_panel=info.get("weights") is not None)
+        evidence = {"kind": "spot", "job_height": job_height, "job_id": job.job_id, "beneficiary": beneficiary,
+                    "pool_height": info["pool_height"], "votes": compact_votes(votes)}
+        if keep is not None:  # before filing: a node that refuses it mustn't lose it
+            keep.update(out, votes=[v.model_dump() for v in votes], evidence=evidence if upheld else None)
         if out["upheld"]:
-            out["chain"] = self.chain.dispute({
-                "kind": "spot", "job_height": job_height, "job_id": job.job_id, "beneficiary": beneficiary,
-                "pool_height": info["pool_height"], "votes": compact_votes(votes),
-            })
+            out["chain"] = self.chain.dispute(evidence)
         return out
+
+    def judge_check(self, address: str, job: InferenceJob, output_text: str,
+                    sealed_keys: dict[str, str]) -> dict[str, Any]:
+        """A spot check brought by one of the job's own judges
+        (validator/watch.py), whichever gateway had the job. Answers at once,
+        and the judge asks again for the outcome:
+
+        `keys`: send the prompt sealed to these panel members' keys.
+        `running`: the panel is at it. `done`: its signed votes, and the
+        evidence if it found a mismatch.
+
+        Only for a job the chain selected, with its reveal on chain, brought
+        by an address whose vote is in it. A check the panel decided isn't run
+        again; an undecided one can be brought once by each judge. Raises
+        CheckRefused."""
+        where = self.chain.job(job.job_id)
+        spot = (where or {}).get("spot") or {}
+        if where is None or not spot.get("known"):
+            raise CheckRefused(409, "the job isn't on this gateway's chain with a block after it yet")
+        entry = where["entry"]
+        if address not in {v["validator_id"] for v in entry.get("votes") or []}:
+            raise CheckRefused(403, "only a validator that voted on this job can bring its check")
+        if not spot.get("selected"):
+            raise CheckRefused(400, "the chain didn't select this job")
+        if not where.get("reveal"):
+            raise CheckRefused(409, "the miner's reveal isn't on chain yet")
+        if job.prompt or job.commitment() != entry["job_commitment"]:
+            raise CheckRefused(400, "that is not the job on the chain, or its prompt isn't sealed")
+        if JobResult.hash_output(output_text) != entry["output_hash"]:
+            raise CheckRefused(400, "that is not the answer on the chain")
+        with self._judge_lock:
+            state = self._judge_checks.get(job.job_id)
+            if state is not None:
+                if state["out"] is None:
+                    return {"state": "running"}
+                if state["decided"] or address in state["starters"]:
+                    return {"state": "done", **state["out"]}
+        height = int(where["height"])
+        if not job.sealed_prompt or not sealed_keys:
+            info = self.chain.audit_committee(height, job.job_id, address, kind="spot")
+            keys = self.enc_keys()
+            return {"state": "keys", "keys": [keys[a] for a in info["panel"]["candidates"] if a in keys]}
+        with self._judge_lock:
+            now = time.time()
+            for jid in [j for j, s in self._judge_checks.items() if s["out"] is not None and now - s["at"] > 7200]:
+                del self._judge_checks[jid]
+            state = self._judge_checks.get(job.job_id)
+            if state is not None and state["out"] is None:
+                return {"state": "running"}
+            if sum(1 for s in self._judge_checks.values() if s["out"] is None) >= JUDGE_CHECKS_AT_ONCE:
+                raise CheckRefused(409, "busy with other checks; ask again")
+            starters = (state["starters"] if state else set()) | {address}
+            state = self._judge_checks[job.job_id] = {"at": now, "starters": starters, "decided": False, "out": None}
+        result = JobResult.from_entry(entry, output_text)
+        result.sealed_keys = dict(sealed_keys)
+
+        def run() -> None:
+            keep: dict[str, Any] = {}
+            try:
+                self.spot_check(job, result, height, address, reveal=where["reveal"], keep=keep)
+            except Exception as exc:  # noqa: BLE001 - the judge still gets the votes and files them itself
+                print(f"[gateway] a judge's spot check of {job.job_id}: {exc}")
+            out = {"upheld": bool(keep.get("upheld")), "matches": keep.get("matches", 0),
+                   "mismatches": keep.get("mismatches", 0), "needed": keep.get("needed", 0),
+                   "votes": keep.get("votes", []), "evidence": keep.get("evidence")}
+            with self._judge_lock:
+                state["decided"] = out["upheld"] or 0 < out["needed"] <= out["matches"]
+                state["out"] = out
+
+        threading.Thread(target=run, name="judge-check", daemon=True).start()
+        return {"state": "running"}
 
     def queue_spot_check(self, job: InferenceJob, result: JobResult, miner_endpoint: str | None,
                          beneficiary: str) -> bool:

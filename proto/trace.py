@@ -157,6 +157,12 @@ def selected(block_hash: str, job_id: str, percent: int) -> bool:
     return n % 100 < int(percent)
 
 
+def selected_bps(block_hash: str, job_id: str, bps: int) -> bool:
+    """`selected` at a rate in hundredths of a percent (10,000 = every job)."""
+    n = int.from_bytes(hashlib.sha256(f"{block_hash}|{job_id}|select".encode()).digest(), "big")
+    return n % 10_000 < int(bps)
+
+
 def challenge_positions(block_hash: str, job_id: str, trace_len: int, count: int) -> list[int]:
     """Which positions of a job are checked (sorted, distinct), from a block
     sealed after it. A miner that fakes a fraction f of its tokens survives a

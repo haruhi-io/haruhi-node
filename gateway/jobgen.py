@@ -25,7 +25,8 @@ good. Each round therefore:
   with the stash but never reaches zero. Outside miners are served in turn
   (longest waiting first), and a job that doesn't fit waits for the next
   round: it is never moved to a cheaper model, which would hand the work to
-  whoever runs the cheapest one.
+  whoever runs the cheapest one. A job is budgeted with a margin; what it
+  didn't cost goes back to the budget once it has run.
 
 It pays for its jobs like anyone else: from its own wallet, one self-pay job
 at a time per address (`/v1/jobs`). The gateway holds no coins and pays
@@ -110,30 +111,29 @@ SUBJECTS = [
     "a deep-sea diver", "a mountain village", "a chess game in the park", "a garden in spring",
 ]
 
+# Every question here takes more tokens to answer than a job asks for. The burn is
+# paid on the tokens asked for and the reward follows the tokens used, so an
+# answer that ends early is a loss (haikus, slogans, one-word answers).
 TEMPLATES = [
-    "Write a two-sentence story about {s}.",
-    "Describe {s} in three short lines.",
-    "Write a haiku about {s}.",
-    "Give three creative names for a cafe inspired by {s}.",
-    "Explain to a child, in two sentences, what makes {s} interesting.",
-    "Write a one-line slogan featuring {s}.",
-    "List three adjectives that fit {s}, then use one in a sentence.",
+    "Write a five-sentence story about {s}.",
+    "Describe {s} in one long paragraph.",
+    "Write a poem of three verses about {s}.",
+    "Give five creative names for a cafe inspired by {s}, with a sentence on each.",
+    "Explain to a child, in five sentences, what makes {s} interesting.",
+    "Write a letter to a friend about {s}.",
+    "Plan a short film about {s}: the setting, the main character and the ending.",
 ]
 
 FIXED = [
-    "What is the capital of France? Answer in one word.",
-    "Name three primary colors.",
-    "Translate 'good morning' into Spanish, French and Japanese.",
-    "What is 17 times 23? Show the steps briefly.",
-    "Give one tip for staying focused while studying.",
-    "Summarize the water cycle in two sentences.",
-    "What does a CPU do? One sentence.",
-    "Suggest a name for a friendly houseplant.",
-    "Why is the sky blue? Answer in two sentences.",
-    "Write a polite one-line reminder to water the plants.",
-    "What is 12 plus 30? Answer with the number only.",
-    "Spell the word 'stone' backwards.",
-    "How many legs does a spider have? Answer with a number.",
+    "What is the capital of France? Name it first, then say in three sentences what it is known for.",
+    "What is 12 plus 30? Give the number first, then explain step by step how to add them by hand.",
+    "How many legs does a spider have? Give the number first, then explain in three sentences how it uses them.",
+    "Name the three primary colors in one short sentence, then describe each of them in a sentence of its own.",
+    "Give five tips for staying focused while studying, with a sentence on each.",
+    "Explain the water cycle in five sentences.",
+    "What does a CPU do? Explain it in five sentences.",
+    "Why is the sky blue? Answer in five sentences.",
+    "Explain step by step how to repot a houseplant.",
 ]
 
 
@@ -145,17 +145,13 @@ def _has(*parts: str) -> Callable[[str], bool]:
 # miner serving a weaker model than it claims, or fluent nonsense, shows up
 # as failed canaries (junk check, model honesty). Validators
 # only judge whether an answer looks like filler; these judge if it's right.
+# They ask for the answer first: a job is cut off after about 24 tokens.
 CANARIES: dict[str, Callable[[str], bool]] = {
-    "What is the capital of France? Answer in one word.": _has(r"paris"),
-    "Name three primary colors.":
+    FIXED[0]: _has(r"paris"),
+    FIXED[1]: _has(r"\b42\b"),
+    FIXED[2]: _has(r"\b8\b|eight"),
+    FIXED[3]:
         lambda a: sum(bool(re.search(c, a, re.IGNORECASE)) for c in ("red", "blue", "yellow", "green")) >= 2,
-    "Translate 'good morning' into Spanish, French and Japanese.":
-        _has(r"buen[oa]s? d[ií]as", r"bonjour", r"おはよう|ohayo"),
-    "What is 17 times 23? Show the steps briefly.": _has(r"391"),
-    "Summarize the water cycle in two sentences.": _has(r"evapor", r"condens|precipit|rain"),
-    "What is 12 plus 30? Answer with the number only.": _has(r"\b42\b"),
-    "Spell the word 'stone' backwards.": _has(r"e\W*n\W*o\W*t\W*s"),
-    "How many legs does a spider have? Answer with a number.": _has(r"\b8\b|eight"),
 }
 
 
@@ -283,6 +279,7 @@ class JobGenerator:
         self._budget_at: float | None = None
         self.last_served: dict[str, float] = {}  # miner id -> when its last job ran (wall clock)
         self.used: dict[str, float] = {}  # model -> tokens its answers use (moving average)
+        self._paid: dict[str, int] = {}  # paying account -> atoms its last job was signed for
         self._lock = threading.Lock()
         self.rounds = 0
         self.load_state()
@@ -355,7 +352,7 @@ class JobGenerator:
         the top-ups leave that job's cost untouched. The job is the block
         that confirms the top-ups. Funding the funding account alone would
         otherwise sit in the mempool forever."""
-        _, min_fee = self.chain.burn_rules()
+        min_fee = self.chain.transfer_fee()
         target = per_job_atoms * TOPUP_ROUNDS
         rows: list[tuple[str, str, int]] = []
         ready: dict[str, int] = {}
@@ -432,6 +429,13 @@ class JobGenerator:
         a canary), True (right) or False."""
         prompt = make_prompt(self.rng)
         acct = self.store.get(label=payer)
+        self._paid.pop(payer, None)
+
+        def note_price(prepared: dict[str, Any]) -> bool:
+            pay = prepared["payment"]
+            self._paid[payer] = int(pay.get("atoms", 0)) + int(pay.get("fee_atoms", 0))
+            return True
+
         try:
             body = pay_and_run(
                 self.cfg.gateway_url,
@@ -440,6 +444,7 @@ class JobGenerator:
                 max_atoms=int(self.cfg.max_coins * ATOMS_PER_COIN),
                 model=model, max_tokens=max_tokens or self.cfg.max_tokens, temperature=0.7,
                 client=self.client, accept_terms=self.cfg.accept_terms, miner_address=miner_address,
+                confirm=note_price,
             )
         except GatewayError as exc:
             if exc.status == 503:
@@ -450,6 +455,9 @@ class JobGenerator:
             log.warning("job error: %s", exc)
             return "failed", "", None
         miner = str(body.get("pouw", {}).get("miner_id") or "")
+        back = int(body.get("pouw", {}).get("returned_atoms") or 0)
+        if payer in self._paid:
+            self._paid[payer] = max(0, self._paid[payer] - back)  # the chain gives this back
         used = (body.get("usage") or {}).get("completion_tokens")
         if isinstance(used, int) and used > 0:
             self._learn(model, used)
@@ -503,8 +511,11 @@ class JobGenerator:
         dt = self.cfg.interval_s if self._budget_at is None else now - float(self._budget_at)
         self._budget_at = now
         dearest = max((cost(t) for t in outside), default=0)
-        # Saved up for at most an hour (or the dearest job, if that is more).
-        self.budget = min(self.budget + rate * min(3600.0, max(0.0, dt)), max(rate * 3600.0, float(dearest)))
+        # Saved up for at most an hour (or the dearest job, if that is more). The
+        # limit stops the saving, it takes nothing away: in a round where the
+        # outside miner is missing (a restart, a dropped poll) no job sets it.
+        limit = max(rate * 3600.0, float(dearest))
+        self.budget = max(self.budget, min(self.budget + rate * min(3600.0, max(0.0, dt)), limit))
         picked: list[Target] = []
         for t in self._in_turn(outside):
             if cost(t) > self.budget:
@@ -607,12 +618,16 @@ class JobGenerator:
                                      assigned))
         res.sent = len(assigned)
         done = time.time()
-        for (t, _), (outcome, miner, canary) in zip(assigned, outcomes):
+        for (t, payer), (outcome, miner, canary) in zip(assigned, outcomes):
             setattr(res, outcome, getattr(res, outcome) + 1)
             if miner:
                 res.miners[miner] = res.miners.get(miner, 0) + 1
             if outcome == "ok":
                 self.last_served[t.miner_id] = done
+                paid = self._paid.get(payer)
+                if not t.own and "cost" in info and paid is not None:
+                    # Budgeted with a margin for the price moving: the unspent part goes back.
+                    self.budget += max(0, info["cost"](t) - paid)
             elif not t.own and "cost" in info:
                 # Not charged (only a job that passes validation is): its budget goes back.
                 self.budget += info["cost"](t)
@@ -631,6 +646,13 @@ class JobGenerator:
                  res.canaries_passed, res.canaries_failed or "none", extra)
         return res
 
+    def next_wait(self, res: RoundResult, took: float) -> float:
+        """Seconds until the next round. A round that got no job done is tried
+        again within a minute: with long intervals one busy round would
+        otherwise leave the chain without a job for twice as long."""
+        interval = self.cfg.interval_s if res.ok else min(60.0, self.cfg.interval_s)
+        return max(0.0, interval - took)
+
     def run_forever(self) -> None:
         log.info("jobgen started: %s every %.0fs, %d job(s) per miner, cap %d, %d tokens, "
                  "funding account %s",
@@ -643,10 +665,11 @@ class JobGenerator:
                 res = self.run_round()
                 self.save_state()
                 backoff = 0.0 if res.failed < max(1, res.sent) else min(600.0, backoff * 2 or 60.0)
+                wait = max(backoff, self.next_wait(res, time.monotonic() - started))
             except httpx.HTTPError as exc:
                 backoff = min(600.0, backoff * 2 or 30.0)
                 log.warning("gateway or chain unreachable (%s); next try in %.0fs", exc, backoff)
-            wait = max(backoff, self.cfg.interval_s - (time.monotonic() - started))
+                wait = backoff
             time.sleep(wait)
 
 

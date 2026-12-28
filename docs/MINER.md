@@ -101,7 +101,7 @@ N_GPU_LAYERS=99 VRAM_GB=12 MODEL_ID=pouw-cpu-8b python -m miner.launch --gateway
 
 - `N_GPU_LAYERS=99` puts every layer on the GPU when the model fits in VRAM. If it doesn't, use a smaller number and the rest stays in RAM.
 - RAM and VRAM count together toward a model's `min_ram_gb`.
-- GPUs and CPUs don't produce bit-identical numbers. Today validators judge the answer, not the exact bytes, so honest GPU output is paid the same. When model spot checks are switched on ([spot-checks.md](spot-checks.md)), miners' logits are compared within a tolerance. That tolerance must be measured on GPU as well as CPU before the switch, so honest GPU miners stay paid the same.
+- GPUs and CPUs don't produce bit-identical numbers. Today validators judge the answer, not the exact bytes, so honest GPU output is paid the same. When model spot checks are switched on ([spot-checks.md](spot-checks.md)), miners' logits are compared within a tolerance. Measured on one older NVIDIA card (2026-12-28), honest GPU output stayed inside it, for TinyLlama and for Qwen3-8B partly on the card. A modern card is still to be measured before the switch.
 
 ## Sharing a piece of a larger model
 

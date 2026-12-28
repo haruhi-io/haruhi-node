@@ -1,6 +1,6 @@
 # Your own Haruhi node (docs/FULL-NODE.md "Run a sealing node"): a chain node
-# that seals, a gateway, and validators that judge by pulling. No inference:
-# nothing here loads a model, so a small machine can run it.
+# that seals, a gateway, and validators that judge by pulling. Nothing
+# here loads a model (except the optional checker), so a small machine can run it.
 #
 #   python3 ../../scripts/consensus_env.py https://gateway.haruhi.io/chain > consensus.env
 #   cp .env.example .env     # then fill it in
@@ -73,6 +73,26 @@ services:
     depends_on: [gateway]
     profiles: [validator]
 
+  # A start checker of the chain's own jobs (miner/checker.py), on with
+  # COMPOSE_PROFILES=checker. It runs TinyLlama for a few minutes an hour and
+  # believes only this stack's node. Its address (docker compose logs checker)
+  # goes in the network's DRAWN_START_CHECKERS.
+  checker:
+    <<: *node
+    image: ${MINER_IMAGE:-ghcr.io/haruhi-io/haruhi-miner:testnet}
+    command: ["python", "-m", "miner.checker"]
+    environment:
+      CHAIN_URL: http://chain:8332
+      NETWORK: ${NETWORK:-testnet}
+      N_THREADS: ${CHECKER_THREADS:-2}
+      N_PARALLEL: "2"
+      HARUHI_PASSPHRASE_FILE: "${HARUHI_PASSPHRASE_FILE:-}"
+    volumes: [checker-data:/data, "${HARUHI_SECRET_DIR:-/run/haruhi-no-secret}:/run/haruhi-secret:ro"]
+    cpus: ${CHECKER_CPUS:-2}
+    mem_limit: 3g
+    depends_on: [chain]
+    profiles: [checker]
+
   gateway:
     <<: *node
     command: ["python", "-m", "gateway.app"]
@@ -133,6 +153,7 @@ services:
 volumes:
   chain-data:
   validator-data:
+  checker-data:
   gateway-data:
   caddy-data:
   caddy-config:

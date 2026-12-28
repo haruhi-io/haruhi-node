@@ -60,6 +60,23 @@ def job_accepted(kind: object, params: object = None) -> bool:
     return kind in ("text", "embed") and canon == {}
 
 
+def priority_memo(atoms: int) -> str:
+    """The memo of a job payment that jumps the queue. Where the chain gives
+    back the burn a job didn't use (JOB_REFUND_FROM_HEIGHT), it tells the chain
+    to burn this much on top; without it a queue jump would cost nothing. The
+    payer signs it with the payment."""
+    return f"priority:{int(atoms)}" if int(atoms) > 0 else ""
+
+
+def memo_priority(memo: str) -> int:
+    """Atoms a job payment's memo names as its priority; 0 for any other memo."""
+    head, sep, digits = str(memo or "").partition(":")
+    if head != "priority" or not sep or not digits.isascii() or not digits.isdigit():
+        return 0
+    atoms = int(digits)
+    return atoms if priority_memo(atoms) == memo else 0  # one spelling only: no leading zeros
+
+
 def billable_units(job_kind: str, tokens: int, work_weight: int) -> int:
     """Work units of a job: tokens (output tokens for text, input tokens for
     embeddings) at the model's weight. Embedding a token costs a fraction of
@@ -140,7 +157,7 @@ class ChatCompletionRequest(BaseModel):
     # It doesn't change work units, so it can't move block rewards.
     priority_atoms: int = Field(
         default=0, ge=0,
-        description="Extra atoms paid on top and burned in full. When a miner has jobs waiting, "
+        description="Extra atoms paid on top and burned in full, never given back. When a miner has jobs waiting, "
         "the highest priority goes first.",
     )
     priority_coins: float | None = Field(default=None, ge=0, description="The same priority in HRH.")
@@ -311,6 +328,20 @@ class JobResult(BaseModel):
             model_id=self.model_id, output_hash=self.output_hash, tokens_generated=self.tokens_generated,
             payout_address=self.payout_address, trace_root=self.trace_root, trace_len=self.trace_len,
         )
+
+    @classmethod
+    def from_entry(cls, entry: dict[str, Any], output_text: str) -> "JobResult":
+        """The miner's signed receipt as the chain recorded it, with the answer
+        it is for. A spot check must use this one: a vote doesn't cover the
+        trace commitment, so a miner could show its judges another receipt."""
+        return cls(
+            job_id=entry["job_id"], miner_id=entry["miner_id"], model_id=entry["model_id"],
+            job_kind=entry.get("job_kind", DEFAULT_JOB_KIND), output_text=output_text,
+            output_hash=entry["output_hash"], tokens_generated=int(entry["tokens_generated"]), latency_ms=0.0,
+            payout_address=entry["payout_address"], job_commitment=entry["job_commitment"],
+            miner_pubkey=entry["miner_pubkey"], miner_sig=entry["miner_sig"],
+            trace_root=entry.get("trace_root") or "", trace_len=int(entry.get("trace_len") or 0),
+            payout_pubkey=entry.get("payout_pubkey") or "", payout_sig=entry.get("payout_sig") or "")
 
     def sign(self, key: Any, job_commitment: str) -> "JobResult":
         """Sign as the miner (key: its node identity). Returns self."""

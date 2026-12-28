@@ -50,6 +50,8 @@ from typing import Any, Callable
 
 import httpx
 
+from wallet.fees import fetch_transfer_fee
+
 SETTINGS_FILE = "settings.json"
 STOPPED_FILE = "stopped"  # present: mining was stopped from the page
 STOPPED_ENV = "MINER_STOPPED"  # set across the restart that a stop does
@@ -328,7 +330,6 @@ def reveal_wallet_folder(path: Path) -> None:
     subprocess.Popen(["xdg-open", str(folder)])
 
 
-BOND_FEE_ATOMS = 1000  # the chain's MIN_TX_FEE_ATOMS
 CONNECTED_S = 90  # a poll answered this recently counts as connected (a poll waits 25 s)
 
 
@@ -441,8 +442,8 @@ class MinerState:
         kp = self._payout_keypair()
         if kp is None:
             raise ValueError("the payout key is not on this machine, so this miner can't hold a deposit")
-        fee = BOND_FEE_ATOMS
         chain = self.route.pick(fresh=True)[1]  # one node for the nonce and the send
+        fee = fetch_transfer_fee(self.http, chain)
         if kind == "bond":
             have = int(self.http.get(f"{chain}/wallet/balance/{self.payout_address}").json().get("atoms") or 0)
             if atoms + fee > have:

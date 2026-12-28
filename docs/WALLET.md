@@ -133,7 +133,7 @@ python -m wallet history --label alice --chain http://127.0.0.1:8332
 Chain API:
 
 - `POST /tx/send` — broadcast signed tx
-- `GET /tx/mempool`
+- `GET /tx/mempool` (in admission order, `limit` up to 500; `queued`, `bytes` and `max_bytes` say how full the queue is without sending it)
 - `GET /wallet/nonce/{address}`
 - `GET /wallet/history/{address}` (newest first, `limit` up to 500)
 - `GET /tx/{txid}`: one transaction or settled work event, confirmed (with its block, `confirmations` and `final`) or pending (`confirmations` 0)

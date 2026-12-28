@@ -7,8 +7,10 @@ from typing import Any
 
 import httpx
 
+from gateway.payer import MATCH_DRAWN_PAY
 from proto.schemas import Attestation, InferenceJob, JobResult, PouwCommitment
 from haruhi_wallet.tx import TransferTx
+from wallet.fees import transfer_fee
 
 
 class ChainSubmitError(RuntimeError):
@@ -53,6 +55,24 @@ class ChainClient:
         """(burn floor per work unit right now, least fee any transfer burns)."""
         rules = self._get("/work/pending")
         return int(rules["min_burn_atoms_per_unit"]), int(rules.get("min_tx_fee_atoms", 1000))
+
+    def matching_tip(self) -> int:
+        """The tip per work unit that matches what the chain's own jobs pay; 0 on a chain without them."""
+        return int(self._get("/work/pending").get("matching_tip_atoms_per_unit") or 0) if MATCH_DRAWN_PAY else 0
+
+    def transfer_fee(self) -> int:
+        """A fee that is enough for a transfer that pays for no job."""
+        return transfer_fee(self._get("/work/pending"))
+
+    def returns_unused_burn(self) -> bool:
+        """Whether the chain gives a payer back the burn their job didn't use."""
+        return bool(self._get("/work/pending").get("returns_unused_burn"))
+
+    def model_list(self) -> dict[str, int] | None:
+        """model id -> work weight for the models the chain records work for;
+        None if it takes any (or doesn't say)."""
+        models = self._get("/work/pending").get("models")
+        return None if models is None else {m: int(v["work_weight"]) for m, v in models.items()}
 
     def median_work(self) -> int | None:
         """Median work units per block the burn floor (and, from

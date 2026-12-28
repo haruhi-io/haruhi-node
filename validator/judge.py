@@ -167,6 +167,10 @@ class JudgeValidator:
         except InvalidTag as exc:
             raise ValueError("prompt doesn't decrypt") from exc
 
+    def open_job(self, job: InferenceJob, result: JobResult) -> InferenceJob:
+        """`job` with a readable prompt, or KeyError/ValueError/RuntimeError."""
+        return self._open(job, result)
+
     def enc_key(self) -> dict[str, str] | None:
         """This validator's published encryption key (for sealed prompts)."""
         if self.keypair is None:
@@ -230,14 +234,14 @@ class JudgeValidator:
                     or not reveal_signed_ok(reveal, job.job_id, root, positions, result.miner_pubkey)):
                 return None
             if job.prompt_sha256 and not job.prompt:
-                return None
+                job = self._open(job, result)  # sealed to the panel by whoever brought the check
             if self.checker is not None:
                 match, why = self.checker(job, result.output_text, reveal, root, length, positions,
                                           result.tokens_generated)
             else:
                 why = check_reveal(reveal, root, length, positions, job.temperature, job.sample_seed)
                 match = False if why else None
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, RuntimeError):
             return None
         if match is None:
             return None

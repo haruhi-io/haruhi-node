@@ -12,10 +12,9 @@ import httpx
 
 from haruhi_wallet.address import is_valid_address
 from haruhi_wallet.store import WalletStore
+from wallet.fees import OLD_FEE_ATOMS as DEFAULT_FEE_ATOMS, fetch_transfer_fee
 
 ATOMS_PER_COIN = 100_000_000
-# The chain's default MIN_TX_FEE_ATOMS (chain/node.py); a send below it is refused.
-DEFAULT_FEE_ATOMS = 1000
 # The public gateways, tried in this order until one answers.
 DEFAULT_GATEWAYS = "https://gateway.haruhi.io,https://gateway2.haruhi.io"
 
@@ -133,9 +132,11 @@ def cmd_send(args: argparse.Namespace) -> None:
 
     chain = (args.chain or os.getenv("CHAIN_URL", "http://127.0.0.1:8332")).rstrip("/")
     atoms = int(round(float(args.coins) * ATOMS_PER_COIN)) if args.coins is not None else int(args.atoms)
-    fee_atoms = int(round(float(args.fee_coins) * ATOMS_PER_COIN)) if args.fee_coins is not None else int(args.fee_atoms)
+    fee_atoms = int(round(float(args.fee_coins) * ATOMS_PER_COIN)) if args.fee_coins is not None else args.fee_atoms
 
     with httpx.Client(timeout=10.0) as client:
+        if fee_atoms is None:
+            fee_atoms = fetch_transfer_fee(client, chain)
         nonce_resp = client.get(f"{chain}/wallet/nonce/{acct.address}")
         nonce_resp.raise_for_status()
         nonce = int(nonce_resp.json()["next_nonce"])  # counts transfers still in the mempool
@@ -348,9 +349,10 @@ def cmd_bond(args: argparse.Namespace) -> None:
             print(json.dumps(resp.json(), indent=2))
             return
         nonce = int(client.get(f"{chain}/wallet/nonce/{acct.address}").json()["next_nonce"])
+        fee_atoms = args.fee_atoms if args.fee_atoms is not None else fetch_transfer_fee(client, chain)
         tx = build_signed_bond(
             keypair=store.keypair(args.label), from_address=acct.address, kind=args.cmd,
-            atoms=int(round(args.coins * ATOMS_PER_COIN)), nonce=nonce, fee_atoms=args.fee_atoms,
+            atoms=int(round(args.coins * ATOMS_PER_COIN)), nonce=nonce, fee_atoms=fee_atoms,
         )
         resp = client.post(f"{chain}/bond/send", json=tx.model_dump())
         if resp.status_code >= 400:
@@ -368,6 +370,22 @@ def cmd_authorize_miner(args: argparse.Namespace) -> None:
     pub, sig = sign_with(store.keypair(args.label), miner_auth_message(args.node_key, acct.address))
     print(f"MINER_ADDRESS={acct.address}")
     print(f"MINER_AUTH={pub}:{sig}")
+
+
+def cmd_authorize_drawn(args: argparse.Namespace) -> None:
+    """Let a miner's node key hand in the chain's own jobs for this address
+    (docs/DRAWN-JOBS.md) and put up at most --max-deposit HRH of it a round.
+    Prints the value for its DRAWN_AUTH."""
+    from proto.drawn import auth_message
+    from proto.signing import sign_with
+
+    store = _store(args.wallet)
+    acct = store.get(label=args.label)
+    atoms = int(round(args.max_deposit * ATOMS_PER_COIN))
+    pub, sig = sign_with(store.keypair(args.label), auth_message(acct.address, args.node_key, atoms, args.epoch))
+    print(f"MINER_ADDRESS={acct.address}")
+    print("DRAWN_AUTH=" + json.dumps({"pubkey": args.node_key, "max_deposit_atoms": atoms, "epoch": args.epoch,
+                                      "auth_pubkey": pub, "auth_sig": sig}, separators=(",", ":")))
 
 
 def cmd_authorize_sealer(args: argparse.Namespace) -> None:
@@ -471,8 +489,8 @@ def main(argv: list[str] | None = None) -> None:
     p_send.add_argument("--coins", type=float, help="Amount in coins")
     p_send.add_argument("--atoms", type=int, default=0, help="Amount in atoms (if --coins omitted)")
     p_send.add_argument("--fee-coins", type=float, dest="fee_coins")
-    p_send.add_argument("--fee-atoms", type=int, default=DEFAULT_FEE_ATOMS, dest="fee_atoms",
-                        help=f"default {DEFAULT_FEE_ATOMS}, the chain's minimum")
+    p_send.add_argument("--fee-atoms", type=int, default=None, dest="fee_atoms",
+                        help="default: what the chain asks")
     p_send.add_argument("--chain", help="Chain node base URL")
     p_send.add_argument("--memo", help="Up to 64 printable ASCII characters the receiver sees "
                         "(e.g. an exchange's deposit tag). Public on chain")
@@ -493,7 +511,8 @@ def main(argv: list[str] | None = None) -> None:
     p_pay.add_argument("--yes", action="store_true", help="Don't ask before paying (needs --max-coins)")
     p_pay.add_argument("--json", action="store_true", help="Print the whole response")
     p_pay.add_argument("--seal", action="store_true",
-                       help="Encrypt the prompt so only the miner and its validators can read it "
+                       help="Encrypt the prompt so only the miner and its validators can read it. If one of them "
+                       "finds the answer doesn't match the model, the validators that check it read it too "
                        "(the wallet then also picks the miner)")
     p_pay.add_argument("--pick-miner", action="store_true", dest="pick_miner",
                        help="Let this wallet, not the gateway, choose the miner (by work on chain)")
@@ -553,7 +572,7 @@ def main(argv: list[str] | None = None) -> None:
         _add_wallet_path(p_bond)
         p_bond.add_argument("--label", default="default")
         p_bond.add_argument("--coins", type=float, help="Amount in coins")
-        p_bond.add_argument("--fee-atoms", type=int, default=DEFAULT_FEE_ATOMS, dest="fee_atoms")
+        p_bond.add_argument("--fee-atoms", type=int, default=None, dest="fee_atoms")
         p_bond.add_argument("--chain", help="Chain node base URL")
         p_bond.set_defaults(func=cmd_bond)
 
@@ -563,6 +582,15 @@ def main(argv: list[str] | None = None) -> None:
     p_auth.add_argument("--node-key", required=True, dest="node_key",
                         help="The miner's node key (3,904 hex; it is in the miner's node.json as node_id)")
     p_auth.set_defaults(func=cmd_authorize_miner)
+
+    p_drawn = sub.add_parser("authorize-drawn", help="Let a miner's node key hand in the chain's own jobs for this address")
+    _add_wallet_path(p_drawn)
+    p_drawn.add_argument("--label", default="default")
+    p_drawn.add_argument("--node-key", required=True, dest="node_key", help="The miner's node key (node_id in its node.json)")
+    p_drawn.add_argument("--max-deposit", required=True, type=float, dest="max_deposit",
+                         help="the most HRH it may put up in one round (about an hour)")
+    p_drawn.add_argument("--epoch", type=int, default=0, help="raise it by one to replace an earlier key or limit")
+    p_drawn.set_defaults(func=cmd_authorize_drawn)
 
     p_seal = sub.add_parser("authorize-sealer", help="Authorise a sealing node's key to seal blocks for this address")
     _add_wallet_path(p_seal)

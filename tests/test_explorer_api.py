@@ -110,7 +110,8 @@ class ExplorerApiTests(unittest.TestCase):
     def test_mempool_route_is_not_shadowed(self) -> None:
         r = self.client.get("/tx/mempool")
         self.assertEqual(r.status_code, 200)
-        self.assertEqual(r.json(), {"txs": []})
+        self.assertEqual(r.json(), {"txs": [], "queued": 0, "bytes": 0,
+                                    "max_bytes": chain_node.MAX_MEMPOOL_BYTES})
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ JSON-RPC-ish API, PoUW mining, peer hello/sync, optional ZMQ for explorers.
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import os
 import secrets
@@ -27,13 +28,16 @@ from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
 
-from chain.burn_floor import WorkWindow, block_work_units, floor_per_unit
+from chain.burn_floor import WorkWindow, block_work_units, floor_per_unit, supply_reward
 from chain.consensus import BlockTemplate, PouwBlockValidator
+from chain import drawn, space
 from chain.emission import reward_atoms
 from chain.p2p import NETWORK_MAGIC, PROTOCOL_VERSION, USER_AGENT, PeerBook, dialback_url
 from chain.store import CAN_SPILL, BlockList, LogFile, Ref, scan_log
 from chain.upnp import PortMapper
-from proto.schemas import ACCEPTED_JOB_KINDS, Attestation, PouwCommitment, job_kind_accepted, work_root_of
+from proto.schemas import (
+    ACCEPTED_JOB_KINDS, Attestation, PouwCommitment, job_kind_accepted, memo_priority, work_root_of,
+)
 from haruhi_wallet.address import is_valid_address
 from haruhi_wallet.keys import is_public_key_hex, require_pq
 from haruhi_wallet.network import looks_like_address
@@ -74,8 +78,13 @@ from chain.committee import (
     SEED_MAX_AGE,
     SPOT_CHECK_FROM_HEIGHT,
     SPOT_CHECK_POSITIONS,
+    SPOT_RISK_FROM_HEIGHT,
     SPOT_REVEAL_BLOCKS,
     normalize_reveal,
+    check_rates,
+    check_rates_well_formed,
+    listed_models,
+    risk_bps,
     spot_selected,
     unrevealed,
     verify_reveal,
@@ -129,6 +138,8 @@ CHECKPOINTS = {
     int(h): x.strip() for h, _, x in
     (p.partition(":") for p in os.getenv("CHECKPOINTS", "").split(",") if p.strip())
 }
+if SPOT_RISK_FROM_HEIGHT < SPOT_CHECK_FROM_HEIGHT:
+    raise SystemExit("SPOT_RISK_FROM_HEIGHT can't come before SPOT_CHECK_FROM_HEIGHT: the rate is for spot checks")
 if not 1 <= SPOT_CHECK_POSITIONS <= 64:
     raise SystemExit("SPOT_CHECK_POSITIONS must be between 1 and 64 (a reveal holds at most 64 positions)")
 if PAY_HOLD_BLOCKS < SPOT_REVEAL_BLOCKS + 3:
@@ -176,6 +187,21 @@ MAX_WORK_PER_BLOCK = int(os.getenv("MAX_WORK_PER_BLOCK", "1000"))
 # gateway waits for a miner (pickup 120 s + result 600 s by default).
 PAYMENT_HOLD_S = float(os.getenv("PAYMENT_HOLD_S", "900"))
 MAX_HELD_PAYMENTS = int(os.getenv("MAX_HELD_PAYMENTS", "10000"))
+# The queue of unconfirmed spends is bounded by the bytes it would take in a
+# block, not by a count: a transfer is about 11 KB, nearly all of it its
+# post-quantum signature, so bytes are what cost a node its memory. /tx/send is
+# public, so without this one funded address can queue millions, and the damage
+# is done at admission, long before any of them confirm
+# (docs/reviews/2026-12-28-codebase.md, finding A). Full, the queue takes a
+# spend only if it pays more per byte than what would have to leave to fit it,
+# and only a last nonce ever leaves, so no address keeps a gap it can't spend
+# past. Default: about 20 blocks of spends.
+MAX_MEMPOOL_BYTES = int(os.getenv("MAX_MEMPOOL_BYTES", str(20 * space.MAX_SPEND_BYTES)))
+# Settlements are bounded by the open locks they must name, so this is a
+# backstop rather than a guard. They carry deadlines (a claim must land before
+# the refund does), so a full queue refuses new ones instead of evicting: no
+# settlement is ever dropped in favour of one that pays better.
+MAX_SETTLE_POOL_BYTES = int(os.getenv("MAX_SETTLE_POOL_BYTES", str(20 * space.MAX_SETTLE_BYTES)))
 # From this work height on (the count of blocks that carry jobs, this one
 # included; blocks without jobs don't count), every job in a block must carry
 # a signed coin payment to its miner that burns at least
@@ -197,6 +223,25 @@ BURN_FLOOR_WINDOW_BLOCKS = int(os.getenv("BURN_FLOOR_WINDOW_BLOCKS", "1440"))  #
 # replays. 0 = adaptive from genesis (new chains, mainnet).
 BURN_FLOOR_ADAPTIVE_FROM_HEIGHT = int(os.getenv("BURN_FLOOR_ADAPTIVE_FROM_HEIGHT", "0"))
 LEGACY_BURN_FLOOR_WORK_TARGET = 1_000_000
+# A price that follows the supply. Off until
+# set. From this height every block states the coins that exist. After it, the
+# reward paid jobs share, and the burn measured against it, shrink together
+# until a day of full blocks costs at most SUPPLY_PRICE_DAY_BPS / 10,000 of
+# those coins, and the work the price is measured against falls by at most half
+# in PRICE_FALL_HALF_BLOCKS. Burn and reward keep their ratio, so paying
+# yourself for jobs still gains nothing. Only active where the reward goes by
+# work (below) and jobs must be paid.
+SUPPLY_PRICE_FROM_HEIGHT = int(os.getenv("SUPPLY_PRICE_FROM_HEIGHT", str(10**12)))
+SUPPLY_PRICE_DAY_BPS = int(os.getenv("SUPPLY_PRICE_DAY_BPS", "200"))  # 2%
+PRICE_FALL_HALF_BLOCKS = int(os.getenv("PRICE_FALL_HALF_BLOCKS", "43200"))  # ~30 days
+# Give back what a job didn't use (off until set). A payment is
+# signed before the job runs, for the most work it can take. From this height
+# only the burn for the work recorded is burned (plus a priority, see
+# proto.schemas.priority_memo), and the rest of `fee_atoms` goes back to the
+# payer in the same block. What the miner gets (`atoms`) doesn't change.
+JOB_REFUND_FROM_HEIGHT = int(os.getenv("JOB_REFUND_FROM_HEIGHT", str(10**12)))
+if not 1 <= SUPPLY_PRICE_DAY_BPS <= 10_000 or PRICE_FALL_HALF_BLOCKS < 0:
+    raise SystemExit("SUPPLY_PRICE_DAY_BPS must be 1 to 10000 and PRICE_FALL_HALF_BLOCKS 0 or more")
 # Reward by work (hard-fork switch): from this height a block mints
 #   reward(h) * min(work units in the block, median) // median
 # with the same median the burn floor uses. A block with less work than the
@@ -259,9 +304,9 @@ app.add_middleware(GZipMiddleware, minimum_size=4096, compresslevel=6)
 _FORWARD_POST = {
     "/work/submit": "/work/relay", "/work/relay": "/work/relay", "/work/hold": "/work/hold",
     "/work/release": "/work/release", "/work/reveal": "/work/reveal", "/work/dispute": "/work/dispute",
-    "/tx/send": "/tx/send", "/bond/send": "/bond/send",
+    "/tx/send": "/tx/send", "/bond/send": "/bond/send", "/drawn/batch": "/drawn/batch", "/drawn/proof": "/drawn/proof",
 }
-_FORWARD_GET_PREFIXES = ("/wallet/balance/", "/wallet/nonce/", "/tx/mempool", "/work/pending", "/work/job/")
+_FORWARD_GET_PREFIXES = ("/wallet/balance/", "/wallet/nonce/", "/tx/mempool", "/work/pending", "/work/job/", "/drawn")
 
 
 @app.middleware("http")
@@ -304,7 +349,7 @@ class BlockDigest(NamedTuple):
     """What the node still needs to know at once about a block that has left memory."""
 
     units: int  # work units
-    minted: int  # atoms its coinbase issued
+    minted: int  # atoms its coinbase issued, and what it paid for the chain's own jobs
     votes: tuple[tuple[str, int], ...]  # (validator, signed votes)
     pruned: bool  # holds a job whose signatures were pruned
     prunable: bool  # holds a signed job that still has them
@@ -321,7 +366,8 @@ def _block_digest(b: dict[str, Any]) -> BlockDigest:
                 votes[vid] = votes.get(vid, 0) + 1
     return BlockDigest(
         units=block_work_units(b),
-        minted=sum(int(t.get("value_atoms", 0)) for t in b.get("tx") or [] if t.get("coinbase")),
+        minted=sum(int(t.get("value_atoms", 0)) for t in b.get("tx") or [] if t.get("coinbase"))
+        + sum(int(x) for t in b.get("tx") or [] if t.get("drawn_pay") for _, x in t["drawn_pay"]["pay"]),
         votes=tuple(votes.items()),
         pruned=any(is_pruned(e) for e in work),
         prunable=any("seed_height" in e and not is_pruned(e) for e in work),
@@ -330,6 +376,140 @@ def _block_digest(b: dict[str, Any]) -> BlockDigest:
 
 def _block_list(blocks: Any = ()) -> BlockList:
     return BlockList(blocks, keep=BLOCKS_IN_MEMORY, digest_of=_block_digest)
+
+
+class _Atoms(dict):
+    """address -> atoms, with the sum kept as it changes: every block states
+    the coins in existence (`_exists_locked`), and adding up all addresses for
+    each would make a replay take forever."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.total = 0
+
+    def __setitem__(self, address: str, atoms: int) -> None:
+        self.total += atoms - self.get(address, 0)
+        super().__setitem__(address, atoms)
+
+    def __delitem__(self, address: str) -> None:
+        self.total -= self[address]
+        super().__delitem__(address)
+
+    def pop(self, address: str, *default: Any) -> Any:
+        self.total -= self.get(address, 0)
+        return super().pop(address, *default)
+
+    def clear(self) -> None:
+        super().clear()
+        self.total = 0
+
+    def update(self, other: dict[str, int]) -> None:  # type: ignore[override]
+        for address, atoms in other.items():
+            self[address] = atoms
+
+    def _unsupported(self, *_: Any, **__: Any) -> Any:
+        raise TypeError("would change atoms without counting them")
+
+    setdefault = popitem = __ior__ = _unsupported
+
+
+class _SizedPool(dict):
+    """txid -> tx, with the bytes it holds kept as it changes.
+
+    A queue of unconfirmed transactions is bounded by bytes, not by a count
+    (MAX_MEMPOOL_BYTES), and measuring the whole pool on every admission is
+    what this avoids. Every way in and out is counted here, so the snapshot and
+    restore around each seal and the clear in `_rebuild_state_locked` stay
+    right without each having to know about the total."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.nbytes = 0
+        self._sizes: dict[str, int] = {}  # measured once, on the way in
+
+    def size_of(self, txid: str) -> int:
+        return self._sizes[txid]
+
+    def __setitem__(self, txid: str, tx: Any) -> None:
+        if txid in self:
+            self.nbytes -= self._sizes.pop(txid)
+        n = space.size(tx.model_dump())  # a block counts it this way too
+        super().__setitem__(txid, tx)
+        self._sizes[txid] = n
+        self.nbytes += n
+
+    def _forget(self, txid: str) -> None:
+        self.nbytes -= self._sizes.pop(txid)
+
+    def __delitem__(self, txid: str) -> None:
+        self._forget(txid)
+        super().__delitem__(txid)
+
+    def pop(self, txid: str, *default: Any) -> Any:
+        if txid in self:
+            self._forget(txid)
+        return super().pop(txid, *default)
+
+    def clear(self) -> None:
+        super().clear()
+        self._sizes.clear()
+        self.nbytes = 0
+
+    def update(self, other: dict[str, Any]) -> None:  # type: ignore[override]
+        for txid, tx in other.items():
+            self[txid] = tx
+
+    def _unsupported(self, *_: Any, **__: Any) -> Any:
+        raise TypeError("would change the pool without counting its bytes")
+
+    setdefault = popitem = __ior__ = _unsupported
+
+
+class _SpendPool(_SizedPool):
+    """Nonce-ordered spends, also indexed by sender.
+
+    Admission has to know what an address already has queued, to check its next
+    nonce and what it has spoken for. Scanning the whole pool for that made
+    admission O(n^2) under the one global lock, so at scale a long queue starved
+    sealing, syncing and every read (docs/reviews/2026-12-28-codebase.md)."""
+
+    def __init__(self) -> None:
+        self.by_address: dict[str, dict[str, Any]] = {}
+        super().__init__()
+
+    def _unindex(self, txid: str) -> None:
+        queued = self.by_address.get(self[txid].from_address)
+        if queued is not None:
+            queued.pop(txid, None)
+            if not queued:
+                del self.by_address[self[txid].from_address]
+
+    def __setitem__(self, txid: str, tx: Any) -> None:
+        if txid in self:
+            self._unindex(txid)
+        super().__setitem__(txid, tx)
+        self.by_address.setdefault(tx.from_address, {})[txid] = tx
+
+    def __delitem__(self, txid: str) -> None:
+        self._unindex(txid)
+        super().__delitem__(txid)
+
+    def pop(self, txid: str, *default: Any) -> Any:
+        if txid in self:
+            self._unindex(txid)
+        return super().pop(txid, *default)
+
+    def clear(self) -> None:
+        self.by_address.clear()
+        super().clear()
+
+    def of(self, address: str) -> list[Any]:
+        """What `address` has queued, in nonce order."""
+        return sorted(self.by_address.get(address, {}).values(), key=lambda t: t.nonce)
+
+
+def _new_window(blocks: Any = ()) -> WorkWindow:
+    return WorkWindow(BURN_FLOOR_WINDOW_BLOCKS, blocks, PRICE_FALL_HALF_BLOCKS)
 
 
 _blocks = _block_list()  # like a list of blocks; old ones are read from the log
@@ -343,20 +523,21 @@ _genesis = {
     "pouw": None,
 }
 _blocks.append(_genesis)
-_balances: dict[str, int] = {}
+_balances = _Atoms()
 _nonces: dict[str, int] = {}  # next expected nonce per address
-_mempool: dict[str, Any] = {}  # txid -> TransferTx | HtlcLockTx (nonce-ordered spends)
-_htlc_pool: dict[str, Any] = {}  # txid -> HtlcClaimTx | HtlcRefundTx
+_mempool = _SpendPool()  # txid -> TransferTx | HtlcLockTx | BondTx (nonce-ordered spends)
+_htlc_pool = _SizedPool()  # txid -> HtlcClaimTx | HtlcRefundTx
 _htlcs: dict[str, dict[str, Any]] = {}  # lock_id -> lock record
+_open_locks: dict[str, int] = {}  # lock_id -> atoms, of the open ones
 _tx_index: list[dict[str, Any]] = []  # confirmed transfer history
 _pending_work: list[dict[str, Any]] = []  # attested jobs waiting for the next block
 # txid -> (job-bound TransferTx, expires_at): self-pay payments reserved for a
 # job that is running. Not in the mempool, so never drained on their own.
 _held: dict[str, tuple[TransferTx, float, str]] = {}  # txid -> (tx, expires_at, gateway key)
-_work_window = WorkWindow(BURN_FLOOR_WINDOW_BLOCKS)  # work per block, kept in step with _blocks
+_work_window = _new_window()  # work per block, kept in step with _blocks
 _vwindow = ValidatorWindow()  # who did recent work: the committee pool, kept in step with _blocks
 _vwindow.push_block(_genesis)
-_bonds: dict[str, int] = {}  # active validator deposits
+_bonds = _Atoms()  # active validator deposits
 _unbonding: list[dict[str, Any]] = []  # {address, atoms, release_height}: deposits on their way out
 _disputed: set[str] = set()  # dispute ids already settled on chain
 _dispute_pool: dict[str, dict[str, Any]] = {}  # checked disputes waiting for the next block
@@ -366,16 +547,60 @@ _revealed: dict[str, dict[str, Any]] = {}  # job id -> its spot-check reveal, on
 # {address, atoms, height, kind: "payment" | "reward", job_id, payer}
 _held_pay: list[dict[str, Any]] = []
 _reveal_pool: dict[str, dict[str, Any]] = {}  # checked reveals waiting for the next block
+_drawn = drawn.DrawnBook()  # the chain's own jobs: batches, their deposits, picks (chain/drawn.py)
+_batch_pool: dict[str, dict[str, Any]] = {}  # address -> checked batch waiting for the next block
+_proof_pool: dict[str, tuple[str, dict[str, Any]]] = {}  # id -> (kind, checked reveal, sheet or opening)
+_PROOF_KINDS = ("drawn_reveal", "drawn_sheet", "drawn_open")
 _sealer_started = False
 
 _zmq_ctx: zmq.Context | None = None
 _zmq_sock: zmq.Socket | None = None
 
 
-def _apply_transfer_locked(tx: TransferTx, hold: tuple[str, int] | None = None) -> None:
+def _job_payments(work: list[dict[str, Any]]) -> dict[str, int]:
+    """payment txid -> work units of the job it pays for."""
+    return {e["payment_txid"]: int(e["work_units"]) for e in work if e.get("payment_txid")}
+
+
+def _returned_atoms(tx: TransferTx, units: int | None, height: int) -> int:
+    """The part of a job payment's `fee_atoms` that goes back to the payer in
+    the block at `height`: all but the burn for the `units` recorded and the
+    priority. 0 for a transfer that pays for no job (`units` None)."""
+    if units is None or height < JOB_REFUND_FROM_HEIGHT:
+        return 0
+    burn = max(MIN_TX_FEE_ATOMS, min_burn_atoms(units, height) + memo_priority(tx.memo))
+    return max(0, tx.fee_atoms - burn)
+
+
+def _fee_due(tx: Any, height: int) -> int:
+    """The least fee of a spend or settlement in block `height` (chain/space.py).
+    A job's payment owes MIN_TX_FEE_ATOMS only: it burns for its job."""
+    if not space.on(height):
+        return MIN_TX_FEE_ATOMS
+    return max(MIN_TX_FEE_ATOMS, space.fee_for(space.size(tx.model_dump())))
+
+
+def _usual_fee(height: int) -> int:
+    """A fee that is enough for any spend or settlement in block `height`."""
+    return max(MIN_TX_FEE_ATOMS, space.fee_for(space.USUAL_BYTES)) if space.on(height) else MIN_TX_FEE_ATOMS
+
+
+def _check_fee(tx: Any, height: int) -> None:
+    due = _fee_due(tx, height)
+    if tx.fee_atoms < due:
+        raise ValueError(f"fee {tx.fee_atoms} below minimum {due}")
+
+
+def _settle_fee_due(tx: Any, lock: dict[str, Any], height: int) -> int:
+    """A lock from before fees went by size may hold less than they are now."""
+    return _fee_due(tx, height) if space.on(lock["locked_height"]) else MIN_TX_FEE_ATOMS
+
+
+def _apply_transfer_locked(tx: TransferTx, hold: tuple[str, int] | None = None, returned: int = 0) -> None:
     """Caller must hold _chain_lock. Raises ValueError on failure.
     `hold` = (job id, height): this transfer pays a miner for that job, and
-    the miner can't spend it until the job's checks are over."""
+    the miner can't spend it until the job's checks are over.
+    `returned`: the part of the fee that is not burned (_returned_atoms)."""
     check = verify_transfer(tx)
     if not check.ok:
         raise ValueError(check.error)
@@ -388,7 +613,7 @@ def _apply_transfer_locked(tx: TransferTx, hold: tuple[str, int] | None = None) 
     bal = _balances.get(tx.from_address, 0)
     if bal < total:
         raise ValueError("insufficient balance")
-    _balances[tx.from_address] = bal - total
+    _balances[tx.from_address] = bal - total + returned
     if hold is not None:
         _held_pay.append({"address": tx.to_address, "atoms": tx.atoms, "height": hold[1], "kind": "payment",
                           "job_id": hold[0], "payer": tx.from_address})
@@ -405,6 +630,7 @@ def _apply_transfer_locked(tx: TransferTx, hold: tuple[str, int] | None = None) 
             "fee_atoms": tx.fee_atoms,
             "nonce": tx.nonce,
             **({"memo": tx.memo} if tx.memo else {}),
+            **({"returned_atoms": returned} if returned else {}),  # of fee_atoms: not burned
         }
     )
 
@@ -420,12 +646,11 @@ def _apply_lock_locked(tx: HtlcLockTx, height: int) -> None:
     check = verify_lock(tx)
     if not check.ok:
         raise ValueError(check.error)
-    if tx.fee_atoms < MIN_TX_FEE_ATOMS:
-        raise ValueError(f"fee {tx.fee_atoms} below minimum {MIN_TX_FEE_ATOMS}")
-    if tx.atoms <= MIN_TX_FEE_ATOMS:
-        # Claims, refunds and releases each pay a fee of at least MIN_TX_FEE_ATOMS out of
+    _check_fee(tx, height)
+    if tx.atoms <= _usual_fee(height):
+        # Claims, refunds and releases each pay their fee out of
         # the lock and must leave something, so a smaller lock could never be settled.
-        raise ValueError(f"lock must hold more than {MIN_TX_FEE_ATOMS} atoms, the fee to settle it")
+        raise ValueError(f"lock must hold more than {_usual_fee(height)} atoms, the fee to settle it")
     if tx.txid in _htlcs:
         raise ValueError("lock already exists")
     _check_lock_window(tx.expiry_height, height)
@@ -449,6 +674,7 @@ def _apply_lock_locked(tx: HtlcLockTx, height: int) -> None:
         "preimage_hex": None,
         "settled_height": None,
     }
+    _open_locks[tx.txid] = tx.atoms
     _tx_index.append({"txid": tx.txid, "kind": "htlc_lock", "from": tx.from_address,
                       "to": tx.to_address, "atoms": tx.atoms, "fee_atoms": tx.fee_atoms,
                       "nonce": tx.nonce})
@@ -461,10 +687,11 @@ def _apply_claim_locked(tx: HtlcClaimTx, height: int) -> None:
     check = verify_claim(tx, lock)
     if not check.ok:
         raise ValueError(check.error)
-    if not MIN_TX_FEE_ATOMS <= tx.fee_atoms < lock["atoms"]:
+    if not _settle_fee_due(tx, lock, height) <= tx.fee_atoms < lock["atoms"]:
         raise ValueError("bad claim fee")
     paid = lock["atoms"] - tx.fee_atoms
     _balances[lock["to_address"]] = _balances.get(lock["to_address"], 0) + paid
+    _open_locks.pop(tx.lock_id, None)
     lock.update(state="claimed", preimage_hex=tx.preimage_hex, settled_height=height)
     _tx_index.append({"txid": tx.txid, "kind": "htlc_claim", "from": lock["from_address"],
                       "to": lock["to_address"], "atoms": paid, "fee_atoms": tx.fee_atoms,
@@ -480,10 +707,11 @@ def _apply_refund_locked(tx: HtlcRefundTx, height: int) -> None:
     check = verify_refund(tx, lock)
     if not check.ok:
         raise ValueError(check.error)
-    if not MIN_TX_FEE_ATOMS <= tx.fee_atoms < lock["atoms"]:
+    if not _settle_fee_due(tx, lock, height) <= tx.fee_atoms < lock["atoms"]:
         raise ValueError("bad refund fee")
     back = lock["atoms"] - tx.fee_atoms
     _balances[lock["from_address"]] = _balances.get(lock["from_address"], 0) + back
+    _open_locks.pop(tx.lock_id, None)
     lock.update(state="refunded", settled_height=height)
     _tx_index.append({"txid": tx.txid, "kind": "htlc_refund", "from": lock["from_address"],
                       "to": lock["from_address"], "atoms": back, "fee_atoms": tx.fee_atoms,
@@ -498,10 +726,11 @@ def _apply_release_locked(tx: HtlcReleaseTx, height: int) -> None:
     check = verify_release(tx, lock)
     if not check.ok:
         raise ValueError(check.error)
-    if not MIN_TX_FEE_ATOMS <= tx.fee_atoms < lock["atoms"]:
+    if not _settle_fee_due(tx, lock, height) <= tx.fee_atoms < lock["atoms"]:
         raise ValueError("bad release fee")
     back = lock["atoms"] - tx.fee_atoms
     _balances[lock["from_address"]] = _balances.get(lock["from_address"], 0) + back
+    _open_locks.pop(tx.lock_id, None)
     lock.update(state="released", settled_height=height)
     _tx_index.append({"txid": tx.txid, "kind": "htlc_release", "from": lock["to_address"],
                       "to": lock["from_address"], "atoms": back, "fee_atoms": tx.fee_atoms,
@@ -517,7 +746,7 @@ _SETTLE_APPLY = {
 
 
 def _pending_from_locked(address: str) -> list[Any]:
-    return sorted((t for t in _mempool.values() if t.from_address == address), key=lambda t: t.nonce)
+    return _mempool.of(address)
 
 
 def _spend_of(tx: Any) -> int:
@@ -530,8 +759,7 @@ def _apply_bond_locked(tx: BondTx, height: int) -> None:
     check = verify_bond(tx)
     if not check.ok:
         raise ValueError(check.error)
-    if tx.fee_atoms < MIN_TX_FEE_ATOMS:
-        raise ValueError(f"fee {tx.fee_atoms} below minimum {MIN_TX_FEE_ATOMS}")
+    _check_fee(tx, height)
     expected = _nonces.get(tx.from_address, 0)
     if tx.nonce != expected:
         raise ValueError(f"bad nonce: got {tx.nonce} expected {expected}")
@@ -572,6 +800,24 @@ def _credit_coinbase_locked(outputs: list[dict[str, Any]], height: int) -> None:
                               "job_id": "", "payer": ""})
         else:
             _balances[addr] = _balances.get(addr, 0) + atoms
+
+
+def _check_rates_locked(work: list[dict[str, Any]], coming: list[dict[str, Any]] = ()) -> dict[str, int]:
+    """The check rate of each address with work in a block, from the state once
+    the block's transactions are applied. `coming`: coinbase outputs not
+    credited yet (a sealer needs the rates before it has the block)."""
+    held = {e["payout_address"]: 0 for e in work}
+    for e in _held_pay:
+        if e["address"] in held:
+            held[e["address"]] += int(e["atoms"])
+    for out in coming:
+        if out["address"] in held and not out.get("validator"):
+            held[out["address"]] += int(out["value_atoms"])
+    locked = {a: _bonds.get(a, 0) for a in held}
+    for u in _unbonding:  # still taken by a slash
+        if u["address"] in locked:
+            locked[u["address"]] += int(u["atoms"])
+    return {a: risk_bps(held[a], locked[a]) for a in sorted(held)}
 
 
 def _release_pay_locked(height: int) -> None:
@@ -679,7 +925,7 @@ def _check_reveal_tx(r: Any, height: int, chain: list[dict[str, Any]] | None = N
             return "no job with that id in that block"
         if is_pruned(entry):
             return "that job's signatures are pruned"
-        return verify_reveal(r, entry, draw_seed(chain[j + 1]))
+        return verify_reveal(r, entry, draw_seed(chain[j + 1]), check_rates(chain[j]))
     except (KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError) as exc:
         return f"malformed reveal: {exc}"
 
@@ -688,6 +934,66 @@ def _apply_reveal_locked(r: dict[str, Any], height: int) -> None:
     _revealed[r["job_id"]] = {**r["reveal"], "height": height}
     _tx_index.append({"txid": hashlib.sha256(f"reveal:{r['job_id']}".encode()).hexdigest(), "kind": "reveal",
                       "from": "", "to": "", "atoms": 0, "fee_atoms": 0, "nonce": 0, "job_id": r["job_id"]})
+
+
+def _batch_fee(b: dict[str, Any]) -> int:
+    """What a batch with a deposit burns for its place in the chain: 1% of
+    what a pick pays, three times that if it also registers a key (it is then
+    three times the size). A stamp has paid in computing."""
+    if not b["stakes"]:
+        return 0
+    return max(MIN_TX_FEE_ATOMS, drawn.pick_atoms(b["round"]) // 100) * (3 if b["reg"] is not None else 1)
+
+
+def _batch_cost(b: dict[str, Any]) -> int:
+    """What a batch takes out of its address's balance: the deposit and the fee."""
+    return b["stakes"] * drawn.stake_atoms(b["round"]) + _batch_fee(b)
+
+
+def _apply_batch_locked(b: dict[str, Any], height: int) -> None:
+    """Record a batch and lock its deposit. Its form and stamp are already
+    checked (drawn.check_in_block). Raises ValueError."""
+    err = drawn.malformed(b) or _drawn.refusal(b, height, draw_seed(_blocks[drawn.start_of(b["round"])]))
+    if err:
+        raise ValueError(err)
+    a, cost = b["address"], _batch_cost(b)
+    if cost:
+        if _balances.get(a, 0) < cost:
+            raise ValueError("insufficient balance")
+        _balances[a] = _balances[a] - cost
+    _drawn.record(b)
+    fee = _batch_fee(b)
+    _tx_index.append({"txid": drawn.batch_id(b), "kind": "drawn_batch", "from": a, "to": "",
+                      "atoms": cost - fee, "fee_atoms": fee, "nonce": 0, "round": b["round"], "jobs": b["n"]})
+
+
+def _apply_proof_locked(kind: str, t: dict[str, Any], height: int) -> None:
+    """Record a reveal, a checker's sheet or its opening. Raises ValueError."""
+    err = drawn.malformed_proof(kind, t) or _drawn.proof_refusal(kind, t, height)
+    if err:
+        raise ValueError(err)
+    _drawn.record_proof(kind, t)
+    _tx_index.append({"txid": drawn.tx_id(kind, t), "kind": kind, "from": t["address"], "to": "", "atoms": 0,
+                      "fee_atoms": 0, "nonce": 0, "round": t["round"]})
+
+
+def _settle_drawn_locked(height: int) -> dict[str, Any] | None:
+    """Close the round of the chain's own jobs that ends at `height`: deposits
+    come back, picks that passed are paid. Runs first in every block, when
+    sealing and when replaying, so both agree. Returns the entry the block
+    must carry about it."""
+    back, entry = _drawn.settle(height)
+    for a, atoms in sorted(back.items()) + (entry["pay"] if entry else []):
+        _balances[a] = _balances.get(a, 0) + atoms
+    return entry
+
+
+def _drawn_pay_rows_locked(entry: dict[str, Any], height: int) -> None:
+    """The history of a settled round: one row for each address paid."""
+    txid = hashlib.sha256(f"drawn_pay:{height}".encode()).hexdigest()
+    for a, atoms in entry["pay"] or [["", 0]]:
+        _tx_index.append({"txid": txid, "kind": "drawn_pay", "from": "", "to": a, "atoms": atoms, "fee_atoms": 0,
+                          "nonce": 0, "round": entry["round"]})
 
 
 def _apply_dispute_locked(d: dict[str, Any], height: int) -> None:
@@ -720,7 +1026,52 @@ def _hold_of_locked(address: str) -> TransferTx | None:
     return None
 
 
-def _admit_tx_locked(tx: TransferTx | HtlcLockTx | BondTx) -> None:
+def _make_room_for_locked(tx: Any) -> None:
+    """Keep the queue of unconfirmed spends inside MAX_MEMPOOL_BYTES.
+
+    Nothing is dropped unless `tx` pays more per byte than it does, so a flood
+    of cheap spends can't push out what people paid for, and filling the queue
+    costs the flooder more each time. Only an address's last nonce can go: its
+    earlier ones are what the later ones count on, and a gap in the middle would
+    leave the rest unspendable. A spend that pays for a waiting job is never
+    dropped -- its job would be orphaned. Raises ValueError, changing nothing,
+    if there is no room `tx` has outbid.
+    """
+    need = space.size(tx.model_dump())
+    if need > MAX_MEMPOOL_BYTES:
+        raise ValueError(f"this spend alone is {need} bytes; the queue holds {MAX_MEMPOOL_BYTES}")
+    if _mempool.nbytes + need <= MAX_MEMPOOL_BYTES:
+        return
+    spoken_for = {e.get("payment_txid") for e in _pending_work}
+    # Each address's own, last nonce first: that is the only end we may take
+    # from, and taking one uncovers the one before it. Never the sender's own
+    # queue, or paying well for a later nonce would drop the earlier ones it
+    # follows, and the spend just admitted would sit behind a gap that nothing
+    # can fill: its nonce is past the run.
+    queues = {
+        a: sorted(q.values(), key=lambda t: -t.nonce)
+        for a, q in _mempool.by_address.items()
+        if a != tx.from_address
+    }
+    rate, freed, drop = _fee_rate(tx), 0, []
+    while _mempool.nbytes + need - freed > MAX_MEMPOOL_BYTES:
+        worst = min(
+            (q[0] for q in queues.values() if q and q[0].txid not in spoken_for),
+            key=_fee_rate,
+            default=None,
+        )
+        if worst is None or _fee_rate(worst) >= rate:
+            raise ValueError(
+                "the queue of unconfirmed spends is full; pay more per byte or retry after a block"
+            )
+        queues[worst.from_address].pop(0)
+        freed += _mempool.size_of(worst.txid)
+        drop.append(worst.txid)
+    for txid in drop:  # only now that it is certain to fit
+        _mempool.pop(txid, None)
+
+
+def _admit_tx_locked(tx: TransferTx | HtlcLockTx | BondTx, pays_job: bool = False) -> None:
     """Mempool admission for nonce-ordered spends (transfers, locks, bonds).
     Sequential nonces per address are allowed, so a gateway can pay for many
     jobs within one block interval. Raises ValueError."""
@@ -730,16 +1081,20 @@ def _admit_tx_locked(tx: TransferTx | HtlcLockTx | BondTx) -> None:
         check = verify_lock(tx) if isinstance(tx, HtlcLockTx) else verify_transfer(tx)
     if not check.ok:
         raise ValueError(check.error)
-    if tx.fee_atoms < MIN_TX_FEE_ATOMS:
-        raise ValueError(f"fee {tx.fee_atoms} below minimum {MIN_TX_FEE_ATOMS}")
+    height = _blocks[-1]["height"] + 1
+    if pays_job:
+        if tx.fee_atoms < MIN_TX_FEE_ATOMS:
+            raise ValueError(f"fee {tx.fee_atoms} below minimum {MIN_TX_FEE_ATOMS}")
+    else:
+        _check_fee(tx, height)
     _purge_holds_locked()
     if _hold_of_locked(tx.from_address) is not None:
         # Its nonce is reserved for a running job; spending it now would leave
         # that job's miner unpaid. Free again once the job settles or expires.
         raise ValueError("a payment from this address is held for a running job; retry after it settles")
     if isinstance(tx, HtlcLockTx):
-        if tx.atoms <= MIN_TX_FEE_ATOMS:
-            raise ValueError(f"lock must hold more than {MIN_TX_FEE_ATOMS} atoms, the fee to settle it")
+        if tx.atoms <= _usual_fee(height):
+            raise ValueError(f"lock must hold more than {_usual_fee(height)} atoms, the fee to settle it")
         if tx.txid in _htlcs:
             raise ValueError("lock already exists")
         _check_lock_window(tx.expiry_height, _blocks[-1]["height"] + 1)
@@ -755,16 +1110,78 @@ def _admit_tx_locked(tx: TransferTx | HtlcLockTx | BondTx) -> None:
         coming = sum(t.atoms for t in pending if isinstance(t, BondTx) and t.kind == "bond")
         if _bonds.get(tx.from_address, 0) + coming - leaving < tx.atoms:
             raise ValueError("unbonding more than is bonded")
+    _make_room_for_locked(tx)
     _mempool[tx.txid] = tx
 
 
-def _drain_mempool_locked(height: int, max_txs: int = 100) -> list[dict[str, Any]]:
+def _fee_rate(tx: Any) -> float:
+    return tx.fee_atoms / space.size(tx.model_dump())
+
+
+def _jobs_that_fit_locked(height: int) -> list[dict[str, Any]]:
+    """The waiting jobs block `height` has room for, with their payments: the
+    ones that burn most for their size first, so whoever pays for priority gets it."""
+    if not space.on(height):
+        return list(_pending_work)
+    def cost(e: dict[str, Any]) -> tuple[int, int]:
+        pay = _mempool.get(e.get("payment_txid") or "")
+        return space.size(e) + (space.size(pay.model_dump()) if pay else 0), pay.fee_atoms if pay else 0
+    room, fits = space.MAX_JOB_BYTES, set()
+    for i, (n, fee) in sorted(((i, cost(e)) for i, e in enumerate(_pending_work)), key=lambda x: (-x[1][1] / x[1][0], x[0])):
+        if n <= room:
+            room -= n
+            fits.add(i)
+    return [e for i, e in enumerate(_pending_work) if i in fits]
+
+
+def _spends_in_order_locked(height: int, units: dict[str, int]) -> list[tuple[str, Any]]:
+    """Queued spends in the order a block takes them. An address's own go by
+    nonce. While space is limited, between addresses the next one that pays
+    most for its size goes first, except that payments for this block's jobs
+    (`units`) have room of their own and go before all, with what their address
+    queued ahead of them. A payment whose job has to wait holds back what comes
+    after it. A spend that doesn't fit holds back its address's later ones."""
+    by_nonce = sorted(_mempool.items(), key=lambda kv: (kv[1].from_address, kv[1].nonce))
+    if not space.on(height):
+        return by_nonce
+    waiting_jobs = {e["payment_txid"] for e in _pending_work if e.get("payment_txid")} - set(units)
+    queues: dict[str, list[tuple[str, Any]]] = {}
+    for txid, tx in by_nonce:
+        queues.setdefault(tx.from_address, []).append((txid, tx))
+    out: list[tuple[str, Any]] = []
+    heap: list[tuple[float, str, int]] = []
+
+    def push(a: str, i: int) -> None:
+        q = queues[a]
+        if i < len(q) and q[i][0] not in waiting_jobs:
+            first = any(txid in units for txid, _ in q[i:])
+            heapq.heappush(heap, (-float("inf") if first else -_fee_rate(q[i][1]), a, i))
+
+    for a in queues:
+        push(a, 0)
+    room = space.MAX_SPEND_BYTES
+    while heap:
+        _, a, i = heapq.heappop(heap)
+        txid, tx = queues[a][i]
+        if txid not in units:
+            n = space.size(tx.model_dump())
+            if n > room:
+                continue
+            room -= n
+        out.append((txid, tx))
+        push(a, i + 1)
+    return out
+
+
+def _drain_mempool_locked(height: int, max_txs: int = 100, jobs: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     """Apply queued spends, then claims, releases, refunds. Returns block tx entries.
-    Claims go first, so a recipient who claimed in time always wins."""
+    Claims go first, so a recipient who claimed in time always wins.
+    `jobs`: the waiting jobs this block will hold (default: all)."""
     included: list[dict[str, Any]] = []
-    held = _held_payments(_pending_work, height)  # a drained job payment always goes in with its job
-    ordered = sorted(_mempool.items(), key=lambda kv: (kv[1].from_address, kv[1].nonce))
-    for txid, tx in ordered:
+    jobs = _pending_work if jobs is None else jobs
+    held = _held_payments(jobs, height)  # a drained job payment always goes in with its job
+    units = _job_payments(jobs)
+    for txid, tx in _spends_in_order_locked(height, units):
         if len(included) >= max_txs:
             break
         try:
@@ -775,17 +1192,22 @@ def _drain_mempool_locked(height: int, max_txs: int = 100) -> list[dict[str, Any
                 _apply_bond_locked(tx, height)
                 entry = {"coinbase": False, "bond": tx.model_dump()}
             else:
-                _apply_transfer_locked(tx, held.get(txid))
+                if txid not in units:
+                    _check_fee(tx, height)
+                _apply_transfer_locked(tx, held.get(txid), _returned_atoms(tx, units.get(txid), height))
                 entry = {"coinbase": False, "transfer": tx.model_dump()}
         except ValueError:
             _mempool.pop(txid, None)  # drop invalid under current state
             continue
         _mempool.pop(txid, None)
         included.append(entry)
-    settles = sorted(_htlc_pool.items(), key=lambda kv: (_SETTLE_ORDER[type(kv[1])], kv[0]))
+    limited, room = space.on(height), space.MAX_SETTLE_BYTES
+    settles = sorted(_htlc_pool.items(), key=lambda kv: (_SETTLE_ORDER[type(kv[1])], -_fee_rate(kv[1]) if limited else 0, kv[0]))
     for txid, tx in settles:
         if len(included) >= max_txs:
             break
+        if limited and space.size(tx.model_dump()) > room:
+            continue  # waits for the next block
         try:
             kind, apply = _SETTLE_APPLY[type(tx)]
             apply(tx, height)
@@ -801,6 +1223,7 @@ def _drain_mempool_locked(height: int, max_txs: int = 100) -> list[dict[str, Any
                 _htlc_pool.pop(txid, None)
             continue
         _htlc_pool.pop(txid, None)
+        room -= space.size(entry[kind]) if limited else 0
         included.append(entry)
     due = _noreveal_for(height)
     if due is not None:
@@ -821,6 +1244,27 @@ def _drain_mempool_locked(height: int, max_txs: int = 100) -> list[dict[str, Any
         settled = {**normalize_dispute(d), "slashed": slashed}
         _apply_dispute_locked(settled, height)
         included.append({"coinbase": False, "dispute": settled})
+    for pid, (kind, t) in sorted(_proof_pool.items()):
+        del _proof_pool[pid]
+        try:
+            _apply_proof_locked(kind, t, height)
+        except ValueError:
+            continue  # too late: dropped
+        included.append({"coinbase": False, kind: t})
+    batches = stamps = 0
+    # The largest deposits first, so filling the blocks takes more coins than it keeps out.
+    for a, b in sorted(_batch_pool.items(), key=lambda kv: (-kv[1]["stakes"], kv[0])):
+        if batches >= drawn.MAX_BATCHES_PER_BLOCK:
+            break
+        if b["stamp"] and stamps >= drawn.MAX_STAMPS_PER_BLOCK:
+            continue  # waits for the next block
+        del _batch_pool[a]
+        try:
+            _apply_batch_locked(b, height)
+        except ValueError:
+            continue  # its round closed, or the coins are gone: dropped
+        batches, stamps = batches + 1, stamps + bool(b["stamp"])
+        included.append({"coinbase": False, "drawn_batch": b})
     return included
 
 
@@ -1070,13 +1514,38 @@ def fees_required(window: WorkWindow | None = None) -> bool:
     return next_work_height(window) >= FEE_REQUIRED_FROM_HEIGHT
 
 
+def _follows_supply(height: int, window: WorkWindow | None = None) -> bool:
+    """Do price and reward at `height` follow the coins that exist? The block
+    before must state them, so not yet at SUPPLY_PRICE_FROM_HEIGHT itself. A
+    full reward next to a smaller burn could be farmed, so never without the
+    reward by work."""
+    return (height > SUPPLY_PRICE_FROM_HEIGHT
+            and height >= max(REWARD_BY_WORK_FROM_HEIGHT, BURN_FLOOR_ADAPTIVE_FROM_HEIGHT)
+            and fees_required(window))
+
+
+def paid_reward_atoms(height: int, window: WorkWindow | None = None) -> int:
+    """What a full block of paid jobs at `height` mints, and what their burn is measured against."""
+    full = drawn.paid_share(reward_atoms(next_work_height(window)), height)
+    if not _follows_supply(height, window):
+        return full
+    return supply_reward(full, _window(window).exists, SUPPLY_PRICE_DAY_BPS, 86_400 // max(1, BLOCK_INTERVAL_S))
+
+
+def price_work(height: int, window: WorkWindow | None = None) -> int:
+    """The work units a full block at `height` is taken to carry."""
+    if not _follows_supply(height, window):
+        return median_work(window)
+    return _window(window).reference(BURN_FLOOR_WORK_TARGET)
+
+
 def burn_floor_per_unit(height: int, window: WorkWindow | None = None) -> int:
     """Floor per work unit at `height`. `window` must hold the blocks before
     `height`; the default is the live chain's, right for the next block."""
-    reward = reward_atoms(next_work_height(window))
+    reward = paid_reward_atoms(height, window)
     if height < BURN_FLOOR_ADAPTIVE_FROM_HEIGHT:
         return floor_per_unit(reward, LEGACY_BURN_FLOOR_WORK_TARGET)
-    return floor_per_unit(reward, median_work(window))
+    return floor_per_unit(reward, price_work(height, window))
 
 
 def _work_list_units(work: list[dict[str, Any]]) -> int:
@@ -1092,15 +1561,32 @@ def block_reward_atoms(height: int, work_units: int, window: WorkWindow | None =
     schedule (docs/BLOCKS-WITHOUT-JOBS.md)."""
     if int(work_units) <= 0:
         return 0
-    full = reward_atoms(next_work_height(window))
+    full = paid_reward_atoms(height, window)
     if height < max(REWARD_BY_WORK_FROM_HEIGHT, BURN_FLOOR_ADAPTIVE_FROM_HEIGHT) or not fees_required(window):
         return full
-    median = max(1, median_work(window))
+    median = max(1, price_work(height, window))
     return full * min(max(0, int(work_units)), median) // median
 
 
 def min_burn_atoms(work_units: int, height: int, window: WorkWindow | None = None) -> int:
     return burn_floor_per_unit(height, window) * max(1, int(work_units))
+
+
+def _exists_locked() -> int:
+    """Every atom in existence: spendable, deposits (active and leaving), open swap locks, held pay,
+    deposits behind batches of the chain's own jobs."""
+    return (_balances.total + _bonds.total + sum(_open_locks.values())
+            + sum(int(u["atoms"]) for u in _unbonding) + sum(int(e["atoms"]) for e in _held_pay)
+            + _drawn.locked_atoms())
+
+
+def _states_supply(block: dict[str, Any]) -> bool:
+    """From SUPPLY_PRICE_FROM_HEIGHT a block must state the coins that exist
+    after it. Whether the number is right shows when it is applied."""
+    if block["height"] < SUPPLY_PRICE_FROM_HEIGHT:
+        return True
+    stated = block["tx"][0].get("exists_atoms")
+    return type(stated) is int and stated >= 0
 
 
 def _apply_block_locked(b: dict[str, Any]) -> None:
@@ -1109,15 +1595,21 @@ def _apply_block_locked(b: dict[str, Any]) -> None:
     if int(b.get("height", 0)) >= 1:
         _release_unbonded_locked(b["height"])
         _release_pay_locked(b["height"])
+        settled = _settle_drawn_locked(b["height"])
+        if [t["drawn_pay"] for t in b.get("tx") or [] if "drawn_pay" in t] != ([settled] if settled else []):
+            raise ValueError("the block misstates what the chain's own jobs pay")
     held = _held_payments((b.get("pouw") or {}).get("work") or [], int(b.get("height", 0)))
+    units = _job_payments((b.get("pouw") or {}).get("work") or [])
     for tx in b.get("tx") or []:
         if tx.get("coinbase"):
             _credit_coinbase_locked(tx.get("outputs") or [], int(b.get("height", 0)))
         else:
-            h = b["height"]
+            h, mark = b["height"], len(_tx_index)
             if tx.get("transfer"):
                 t = TransferTx.model_validate(tx["transfer"])
-                _apply_transfer_locked(t, held.get(t.txid))
+                if t.txid not in units:
+                    _check_fee(t, h)
+                _apply_transfer_locked(t, held.get(t.txid), _returned_atoms(t, units.get(t.txid), h))
             elif tx.get("htlc_lock"):
                 _apply_lock_locked(HtlcLockTx.model_validate(tx["htlc_lock"]), h)
             elif tx.get("htlc_claim"):
@@ -1134,10 +1626,25 @@ def _apply_block_locked(b: dict[str, Any]) -> None:
                 _apply_reveal_locked(tx["reveal"], h)
             elif tx.get("noreveal"):
                 _apply_noreveal_locked(tx["noreveal"], h)
+            elif tx.get("drawn_batch"):
+                _apply_batch_locked(tx["drawn_batch"], h)
+            elif tx.get("drawn_pay"):
+                _drawn_pay_rows_locked(tx["drawn_pay"], h)
+            elif any(tx.get(k) for k in _PROOF_KINDS):
+                kind = next(k for k in _PROOF_KINDS if tx.get(k))
+                _apply_proof_locked(kind, tx[kind], h)
             else:
                 raise ValueError("unknown transaction type")
-            _tx_index[-1]["height"] = h
-            _tx_index[-1]["block_hash"] = b["hash"]
+            for row in _tx_index[mark:]:
+                row["height"] = h
+                row["block_hash"] = b["hash"]
+    rates = check_rates(b)
+    if rates is not None and rates != _check_rates_locked((b.get("pouw") or {}).get("work") or []):
+        raise ValueError("the block's check rates are not what its miners have at risk")
+    if int(b.get("height", 0)) >= max(1, SUPPLY_PRICE_FROM_HEIGHT) and b["tx"][0].get("exists_atoms") != _exists_locked():
+        raise ValueError("the block misstates the coins that exist")
+    # `b` itself may not be in _blocks yet: load_chain adds it after this.
+    _drawn.after_block(int(b.get("height", 0)), lambda h: draw_seed(b if h == b["height"] else _blocks[h]))
     validator.seen_job_ids.update(e["job_id"] for e in ((b.get("pouw") or {}).get("work") or []))
     _job_heights.update((e["job_id"], b["height"]) for e in ((b.get("pouw") or {}).get("work") or []))
     _work_window.push_block(b)
@@ -1147,8 +1654,11 @@ def _apply_block_locked(b: dict[str, Any]) -> None:
 def _rebuild_state_locked() -> None:
     """Recompute balances, nonces, history, locks, seen jobs and the work
     and validator windows from _blocks."""
-    global _work_window, _vwindow
-    _work_window = WorkWindow(BURN_FLOOR_WINDOW_BLOCKS)
+    global _work_window, _vwindow, _drawn
+    _work_window = _new_window()
+    _drawn = drawn.DrawnBook()
+    _batch_pool.clear()
+    _proof_pool.clear()
     _vwindow = ValidatorWindow()
     validator.seen_job_ids = set()
     _balances.clear()
@@ -1157,6 +1667,7 @@ def _rebuild_state_locked() -> None:
     _mempool.clear()
     _htlc_pool.clear()
     _htlcs.clear()
+    _open_locks.clear()
     _held.clear()
     _bonds.clear()
     _unbonding.clear()
@@ -1202,13 +1713,13 @@ def _window_after(prev: dict[str, Any]) -> WorkWindow:
     if prev.get("hash") == _blocks[-1]["hash"] or not 0 <= h < len(_blocks) \
             or _blocks[h].get("hash") != prev.get("hash"):
         return _work_window
-    return WorkWindow(BURN_FLOOR_WINDOW_BLOCKS, _blocks[1:h + 1])
+    return _new_window(_blocks[1:h + 1])
 
 
 def _link_ok(prev: dict[str, Any], block: dict[str, Any], seen_jobs: set[str] | None = None,
              window: WorkWindow | None = None, vwindow: ValidatorWindow | None = None,
              chain: list[dict[str, Any]] | None = None, disputed: set[str] | None = None,
-             revealed: set[str] | None = None, anchor: int = 0) -> bool:
+             revealed: set[str] | None = None, anchor: int = 0, own: bool = False) -> bool:
     """Every rule a stored or synced block must meet:
 
     * next height, hash commits to prev hash + work root + every tx
@@ -1223,8 +1734,13 @@ def _link_ok(prev: dict[str, Any], block: dict[str, Any], seen_jobs: set[str] | 
     * exactly one coinbase, first, worth exactly `block_reward_atoms` (the
       scheduled reward, scaled down by work from REWARD_BY_WORK_FROM_HEIGHT), and
       split across addresses exactly as `split_reward` says
+    * from SUPPLY_PRICE_FROM_HEIGHT the coinbase states the coins that exist
+      (whether it is right shows when the block is applied); price and reward
+      of the next block follow from it
     * a dispute is provable from the chain before it (`chain`, indexed by
       height) and names exactly the validators its evidence convicts
+    * from BLOCK_SPACE_FROM_HEIGHT it fits the room for spends, settlements
+      and jobs (chain/space.py; the fees show when the block is applied)
     * a checkpointed height carries the checkpointed hash
     * a spot-check reveal is the one the chain asked for, in time and once
       (`revealed`: job ids revealed in earlier blocks); and the block slashes
@@ -1235,6 +1751,11 @@ def _link_ok(prev: dict[str, Any], block: dict[str, Any], seen_jobs: set[str] | 
       from the pinned history, so its signatures, and a dispute or reveal
       that cites it, are taken as already checked. Everything the hashes
       cover is still recomputed: work roots, the reward split, payments.
+    * batches of the chain's own jobs are well formed, for the round that takes
+      them, and their stamps are worth what they state (deposits, keys and
+      signatures show when the block is applied, as does what reveals, sheets
+      and openings say and what a settled round pays). A stamp takes 0.2 s to check,
+      so not again at or below `anchor`, nor in this node's `own` block log
     """
     try:
         height = block.get("height")
@@ -1283,6 +1804,13 @@ def _link_ok(prev: dict[str, Any], block: dict[str, Any], seen_jobs: set[str] | 
                 return False
             if "bond" in t and not verify_bond(BondTx.model_validate(t["bond"])).ok:
                 return False
+        if space.on(height) and height > anchor:  # below it, signatures may be pruned
+            if space.too_large(block):
+                return False
+            for t in txs:  # nothing a fee was not measured on
+                for kind, cls in {**_SPEND_TYPES, **_SETTLE_TYPES}.items():
+                    if kind in t and cls.model_validate(t[kind]).model_dump() != t[kind]:
+                        return False
         transfers = {t["transfer"]["txid"]: t["transfer"] for t in txs if t.get("transfer")}
         jobs = set()
         used_payments: set[str] = set()
@@ -1329,6 +1857,8 @@ def _link_ok(prev: dict[str, Any], block: dict[str, Any], seen_jobs: set[str] | 
             return False
         if coinbases[0].get("outputs") != split_reward(reward, work, height):
             return False
+        if not check_rates_well_formed(block, work) or not _states_supply(block):
+            return False
         settled: set[str] = set()
         for t in txs:
             d = t.get("dispute")
@@ -1358,6 +1888,14 @@ def _link_ok(prev: dict[str, Any], block: dict[str, Any], seen_jobs: set[str] | 
             if _check_reveal_tx(r, height, chain, known) or r != normalize_reveal(r):
                 return False
             shown.add(r["job_id"])
+        if drawn.check_in_block([t["drawn_batch"] for t in txs if "drawn_batch" in t], height,
+                                lambda h: draw_seed((_blocks if chain is None else chain)[h]),
+                                stamps=not own and height > anchor):
+            return False
+        for t in txs:
+            for k in _PROOF_KINDS:
+                if k in t and drawn.malformed_proof(k, t[k]):
+                    return False
         slashes = [t["noreveal"] for t in txs if "noreveal" in t]
         due = _noreveal_for(height, chain, revealed)
         if slashes != ([due] if due is not None else []):
@@ -1418,14 +1956,15 @@ def _replay(blocks: Any, anchor: int) -> BlockList:
     blocks = blocks if isinstance(blocks, BlockList) else _block_list(blocks)
     loaded = _block_list([_genesis])
     seen: set[str] = set()
-    window = WorkWindow(BURN_FLOOR_WINDOW_BLOCKS)  # blocks before the one being checked
+    window = _new_window()  # blocks before the one being checked
     vwindow = ValidatorWindow()
     vwindow.push_block(_genesis)
     disputed: set[str] = set()
     revealed: set[str] = set()
     for i in range(len(blocks)):
         block = blocks[i]
-        if not _link_ok(loaded[-1], block, seen, window, vwindow, loaded, disputed, revealed, anchor):
+        if not _link_ok(loaded[-1], block, seen, window, vwindow, loaded, disputed, revealed, anchor,
+                        own=True):
             break
         loaded.take(blocks, i, block)
         window.push_block(block)
@@ -1599,7 +2138,8 @@ class SubmitWorkRequest(BaseModel):
     commitment: PouwCommitment
     attestation: Attestation  # carries the miner's own payout_address + work_units
     # Signed coin payment to the miner for this job: `atoms` to the miner,
-    # `fee_atoms` burned (>= burn_floor_per_unit(height) * work_units).
+    # `fee_atoms` burned (>= burn_floor_per_unit(height) * work_units); from
+    # JOB_REFUND_FROM_HEIGHT what the job didn't use goes back to the payer.
     # Required once the next work height reaches FEE_REQUIRED_FROM_HEIGHT.
     payment: TransferTx | None = None
 
@@ -1739,6 +2279,12 @@ _COMMITTEE_SETTINGS = {
 _SEALER_SETTINGS = ("SEALERS_FROM_HEIGHT", "SEAL_BACKOFF_S", "ANCHOR_DELAY_BLOCKS", "RANK_REORG_BLOCKS",
                     "SEAL_ROTATE_AFTER_BLOCKS", "SEALER_BAN_BLOCKS")
 _CONSENSUS_RAW = ("BOOTSTRAP_VALIDATORS", "FOUNDER_ADDRESSES")
+# Published only once set: a node from before they existed runs the same rules until then.
+_CONSENSUS_WHEN_SET = {"SPOT_RISK_FROM_HEIGHT": str(10**12), "MODEL_LIST": "",
+                       "SUPPLY_PRICE_FROM_HEIGHT": str(10**12), "SUPPLY_PRICE_DAY_BPS": "",
+                       "PRICE_FALL_HALF_BLOCKS": "", "JOB_REFUND_FROM_HEIGHT": str(10**12),
+                       "DRAWN_JOBS_FROM_HEIGHT": str(10**12), **{k: None for k in drawn.SETTINGS},
+                       "BLOCK_SPACE_FROM_HEIGHT": str(10**12), **{k: None for k in space.SETTINGS}}
 CONSENSUS_NOT_COMPARED = ("CHECKPOINTS",)
 
 
@@ -1761,6 +2307,20 @@ def consensus_settings() -> dict[str, str]:
     out["LOGIT_MEAN_TOLERANCE"] = repr(trace_mod.LOGIT_MEAN_TOLERANCE)
     for name in _CONSENSUS_RAW:
         out[name] = os.getenv(name, "").strip()
+    late = {"SPOT_RISK_FROM_HEIGHT": str(committee_mod.SPOT_RISK_FROM_HEIGHT),
+            "MODEL_LIST": os.getenv("MODEL_LIST", "").strip(),
+            "SUPPLY_PRICE_FROM_HEIGHT": str(SUPPLY_PRICE_FROM_HEIGHT),
+            "JOB_REFUND_FROM_HEIGHT": str(JOB_REFUND_FROM_HEIGHT),
+            "DRAWN_JOBS_FROM_HEIGHT": str(drawn.DRAWN_JOBS_FROM_HEIGHT),
+            "BLOCK_SPACE_FROM_HEIGHT": str(space.BLOCK_SPACE_FROM_HEIGHT)}
+    if late["BLOCK_SPACE_FROM_HEIGHT"] != _CONSENSUS_WHEN_SET["BLOCK_SPACE_FROM_HEIGHT"]:
+        late.update((k, str(getattr(space, k))) for k in space.SETTINGS)
+    if late["DRAWN_JOBS_FROM_HEIGHT"] != _CONSENSUS_WHEN_SET["DRAWN_JOBS_FROM_HEIGHT"]:
+        late.update((k, str(getattr(drawn, k))) for k in drawn.SETTINGS)
+    if late["SUPPLY_PRICE_FROM_HEIGHT"] != _CONSENSUS_WHEN_SET["SUPPLY_PRICE_FROM_HEIGHT"]:
+        # They do nothing before then, so they can't split two nodes that differ in them.
+        late.update(SUPPLY_PRICE_DAY_BPS=str(SUPPLY_PRICE_DAY_BPS), PRICE_FALL_HALF_BLOCKS=str(PRICE_FALL_HALF_BLOCKS))
+    out.update({k: v for k, v in late.items() if v != _CONSENSUS_WHEN_SET[k]})
     out["CHECKPOINTS"] = ",".join(f"{h}:{x}" for h, x in sorted(CHECKPOINTS.items()))
     return out
 
@@ -1958,7 +2518,7 @@ def submit_work(body: SubmitWorkRequest) -> dict[str, Any]:
                 raise HTTPException(400, "payment already used")
             held = _held.pop(pay.txid, None)  # its job arrived: release the reservation
             try:
-                _admit_tx_locked(pay)
+                _admit_tx_locked(pay, pays_job=True)
             except ValueError as exc:
                 if held is not None:
                     _held[pay.txid] = held
@@ -1969,12 +2529,15 @@ def submit_work(body: SubmitWorkRequest) -> dict[str, Any]:
         _pending_work.append(entry)
         pending = len(_pending_work)
         seal_at = _next_seal_at_locked()
+        back = 0 if pay is None else _returned_atoms(pay, entry["work_units"], height)
     return {
         "accepted": True,
         "queued": True,
         "next_height": height,
         "pending_jobs": pending,
         "seals_in_s": max(0, seal_at - int(time.time())),
+        # What the payer gets back, if the job lands in the next block.
+        **({"returned": {"txid": pay.txid, "atoms": back}} if back else {}),
     }
 
 
@@ -2028,7 +2591,7 @@ def hold_payment(req: HoldRequest) -> dict[str, Any]:
         if any(e.get("payment_txid") == body.txid for e in _pending_work):
             raise HTTPException(400, "payment already used")
         try:
-            _admit_tx_locked(body)  # every check a real spend gets
+            _admit_tx_locked(body, pays_job=True)  # every other check a real spend gets
         except ValueError as exc:
             raise HTTPException(409 if "held" in str(exc) or "nonce" in str(exc) else 402, str(exc)) from exc
         _mempool.pop(body.txid, None)
@@ -2169,6 +2732,12 @@ def bond_status(address: str) -> dict[str, Any]:
         }
 
 
+def _model_holders_locked(entry: dict[str, Any], tip: int) -> list[str]:
+    """The validators that voted on `entry` and have recent work on its model."""
+    work = _vwindow.model_weights_at(tip, str(entry.get("model_id") or "")) or {}
+    return [v["validator_id"] for v in entry.get("votes") or [] if work.get(v["validator_id"], 0) > 0]
+
+
 @app.get("/work/job/{job_id}")
 def work_job(job_id: str) -> dict[str, Any]:
     """Where a job was recorded, and its entry (receipt, votes, trace commitment)."""
@@ -2181,13 +2750,19 @@ def work_job(job_id: str) -> dict[str, Any]:
         spot: dict[str, Any] = {"known": tip >= height + 1, "selected": False}
         if spot["known"]:
             nxt = draw_seed(_blocks[height + 1])
-            spot["selected"] = height >= SPOT_CHECK_FROM_HEIGHT and spot_selected(entry, nxt)
+            spot["selected"] = height >= SPOT_CHECK_FROM_HEIGHT and spot_selected(
+                entry, nxt, check_rates(_blocks[height]))
             if spot["selected"]:
                 # `revealed`: in a block. `pending`: accepted, waiting for the
                 # next block (kept in memory only: a miner keeps posting until
                 # `revealed`).
                 spot.update(positions=spot_positions(entry, nxt), deadline=height + 1 + SPOT_REVEAL_BLOCKS,
-                            revealed=job_id in _revealed, pending=job_id in _reveal_pool)
+                            revealed=job_id in _revealed, pending=job_id in _reveal_pool,
+                            # The last block a panel's verdict can settle in, and which of
+                            # the job's judges mined its model lately, so hold the file
+                            # (validator/watch.py).
+                            settle_by=height + PAY_HOLD_BLOCKS - 1,
+                            holders=_model_holders_locked(entry, tip))
         return {"height": height, "tip": tip, "entry": entry, "spot": spot, "reveal": _revealed.get(job_id)}
 
 
@@ -2205,6 +2780,201 @@ def submit_reveal(r: dict[str, Any]) -> dict[str, Any]:
             raise HTTPException(503, "reveal pool full; retry after the next block")
         _reveal_pool[r["job_id"]] = r
     return {"accepted": True, "next_height": height}
+
+
+_stamp_checks = threading.Semaphore(2)  # each takes about 64 MB for 0.2 s
+
+
+def _check_batch_locked(b: Any, height: int) -> str:
+    """'' if a batch may be queued for block `height`, its stamp aside. The
+    coins it needs must be left after what its address has queued or reserved
+    for running jobs."""
+    err = drawn.check_in_block([b], height, lambda h: "", stamps=False)
+    if err:
+        return err
+    seed = draw_seed(_blocks[drawn.start_of(b["round"])])
+    err = _drawn.refusal(b, height, seed)
+    if err:
+        return err
+    a, cost = b["address"], _batch_cost(b)
+    spoken_for = sum(_spend_of(t) for t in _pending_from_locked(a))
+    spoken_for += sum(_spend_of(t) for t, _, _g in _held.values() if t.from_address == a)
+    if cost and _balances.get(a, 0) - spoken_for < cost:
+        return "insufficient balance"
+    return ""
+
+
+@app.post("/drawn/batch")
+def submit_batch(b: dict[str, Any]) -> dict[str, Any]:
+    """A miner's batch for the round that takes them (docs/DRAWN-JOBS.md). It
+    proves itself, so anyone may relay it."""
+    def check() -> tuple[int, str]:
+        height = _blocks[-1]["height"] + 1
+        address = b.get("address")
+        if isinstance(address, str) and address in _batch_pool:
+            raise HTTPException(409, "a batch from that address is already waiting for a block")
+        if len(_batch_pool) >= 5000:
+            raise HTTPException(503, "batch pool full; retry after the next block")
+        err = _check_batch_locked(b, height)
+        if err:
+            raise HTTPException(400, err)
+        return height, draw_seed(_blocks[drawn.start_of(b["round"])])
+
+    with _chain_lock:
+        height, seed = check()
+    if b["stamp"]:
+        # Not under the lock: anyone could stop the chain with bad stamps.
+        if not _stamp_checks.acquire(timeout=10):
+            raise HTTPException(503, "busy checking stamps; retry")
+        try:
+            err = drawn.check_in_block([b], height, lambda h: seed)
+        finally:
+            _stamp_checks.release()
+        if err:
+            raise HTTPException(400, err)
+    with _chain_lock:
+        height, now = check()  # the chain may have moved on
+        if now != seed:
+            raise HTTPException(400, "the round's seed changed; its jobs are different now")
+        _batch_pool[b["address"]] = b
+    return {"accepted": True, "id": drawn.batch_id(b), "next_height": height}
+
+
+@app.get("/drawn")
+def drawn_now() -> dict[str, Any]:
+    """The round of the chain's own jobs that takes batches in the next block, and what a batch needs."""
+    with _chain_lock:
+        height = _blocks[-1]["height"] + 1
+        rnd = drawn.open_round(height)
+        coming, after = None, 0 if rnd is None else rnd + 1
+        if drawn.start_of(after) < height:  # it has begun, so its jobs are known
+            start = drawn.start_of(after)
+            model, sha = drawn.model_at(start) or ("", "")
+            coming = {"round": after, "start_height": start, "seed": draw_seed(_blocks[start]),
+                      "model_id": model, "model_sha256": sha}
+        if rnd is None:
+            return {"open": False, "from_height": drawn.DRAWN_JOBS_FROM_HEIGHT, "next_height": height, "next": coming,
+                    "start_checkers": drawn.start_checkers(height)}
+        start = drawn.start_of(rnd)
+        model, sha = drawn.model_at(start) or ("", "")
+        return {
+            "open": True, "round": rnd, "start_height": start, "seed": draw_seed(_blocks[start]),
+            "next_height": height, "last_batch_height": start + drawn.LAST_BATCH,
+            "pick_height": start + drawn.PICK_AT, "settle_height": start + drawn.SETTLE_AT,
+            "model_id": model, "model_sha256": sha,
+            "pick_atoms": drawn.pick_atoms(rnd), "stake_atoms": drawn.stake_atoms(rnd),
+            "fee_atoms": _batch_fee({"stakes": 1, "round": rnd, "reg": None}), "picks": drawn.DRAWN_PICKS,
+            "stamp": {"n": drawn.DRAWN_STAMP_N, "tries": _drawn.tries,
+                      "seats_left": max(0, drawn.DRAWN_OPEN_SEATS - _drawn.seats(rnd))},
+            "batches": len(_drawn.rounds.get(rnd, {})), "open_picks": drawn.DRAWN_OPEN_PICKS,
+            # Jobs claimed so far by batches with a deposit: what a miner's own chance goes by.
+            "claimed": sum(b["n"] for b in _drawn.rounds.get(rnd, {}).values() if b["stakes"]),
+            "start_checkers": drawn.start_checkers(height), "next": coming,
+        }
+
+
+@app.get("/drawn/miner/{rnd}/{address}")
+def drawn_miner(rnd: int, address: str) -> dict[str, Any]:
+    """One address's batch in a round and, once drawn, which of its jobs were picked."""
+    with _chain_lock:
+        batch, c = _drawn.rounds.get(rnd, {}).get(address), _drawn.checks.get(rnd)
+        return {"round": rnd, "address": address, "next_height": _blocks[-1]["height"] + 1,
+                "batch": dict(batch) if batch else None, "waiting": address in _batch_pool,
+                "pick_seed": c["seed"] if c else None,
+                "picks": [{"job": i, "revealed": p in c["reveals"]}
+                          for p, (a, i) in enumerate(_drawn.picks.get(rnd) or []) if a == address] if c else []}
+
+
+@app.get("/drawn/rounds")
+def drawn_rounds(limit: int = 24) -> dict[str, Any]:
+    """The latest rounds of the chain's own jobs, newest first (settled ones
+    for about 30 days), for explorers. `minted_atoms` is what a round paid
+    its miners and checkers, `burned_atoms` the deposits lost on fakes."""
+    limit = max(1, min(limit, 200))
+    with _chain_lock:
+        height = _blocks[-1]["height"] + 1
+        out: list[dict[str, Any]] = []
+        for rnd in sorted(set(_drawn.rounds) | set(_drawn.settled), reverse=True)[:limit]:
+            start = drawn.start_of(rnd)
+            row = {"round": rnd, "start_height": start, "settle_height": start + drawn.SETTLE_AT,
+                   "model_id": (drawn.model_at(start) or ("", ""))[0]}
+            if rnd in _drawn.settled:
+                out.append({**row, "status": "settled", **_drawn.settled[rnd]})
+                continue
+            batches = _drawn.rounds[rnd].values()
+            out.append({**row, "status": "checking" if rnd in _drawn.checks else "open", "batches": len(batches),
+                        "with_deposit": sum(b["stakes"] > 0 for b in batches), "jobs": sum(b["n"] for b in batches),
+                        "picks": len(_drawn.picks.get(rnd) or [])})
+        return {"next_height": height, "from_height": drawn.DRAWN_JOBS_FROM_HEIGHT, "rounds": out,
+                "minted_atoms": _drawn.minted_atoms, "burned_atoms": _drawn.burned_atoms}
+
+
+@app.get("/drawn/round/{rnd}")
+def drawn_round(rnd: int) -> dict[str, Any]:
+    """A round's batches and, once drawn, its picks, until the round is settled."""
+    with _chain_lock:
+        if rnd not in _drawn.rounds:
+            raise HTTPException(404, "no batches for that round, or it is settled")
+        picks, c = _drawn.picks.get(rnd), _drawn.checks.get(rnd)
+        return {"round": rnd, "start_height": drawn.start_of(rnd),
+                "batches": {a: dict(b) for a, b in sorted(_drawn.rounds[rnd].items())},
+                "pick_seed": c["seed"] if c else None,
+                "picks": None if picks is None else [
+                    {"address": a, "job": i, "checkers": c["seats"][p], "revealed": p in c["reveals"]}
+                    for p, (a, i) in enumerate(picks)]}
+
+
+@app.post("/drawn/proof")
+def submit_proof(body: dict[str, Any]) -> dict[str, Any]:
+    """`{kind: ...}` with one `drawn_reveal`, `drawn_sheet` or `drawn_open`. It
+    proves itself, so anyone may relay it."""
+    kind = next(iter(body), "")
+    if len(body) != 1 or kind not in _PROOF_KINDS:
+        raise HTTPException(400, "send one of " + ", ".join(_PROOF_KINDS))
+    t = body[kind]
+    with _chain_lock:
+        height = _blocks[-1]["height"] + 1
+        err = drawn.malformed_proof(kind, t) or _drawn.proof_refusal(kind, t, height)
+        if err:
+            raise HTTPException(400, err)
+        pid = drawn.tx_id(kind, t)
+        # The first of each kind stays: nobody else can make a second (docs/DRAWN-JOBS.md).
+        _proof_pool.setdefault(pid, (kind, t))
+    return {"accepted": True, "id": pid, "next_height": height}
+
+
+@app.get("/drawn/reveal/{rnd}/{address}/{job}")
+def drawn_reveal(rnd: int, address: str, job: int) -> dict[str, Any]:
+    """A picked job's reveal, for its checkers, until the round is settled."""
+    with _chain_lock:
+        c, picks = _drawn.checks.get(rnd), _drawn.picks.get(rnd) or []
+        p = picks.index((address, job)) if (address, job) in picks else -1
+        if c is None or p not in c["reveals"]:
+            raise HTTPException(404, "no such reveal")
+        return c["reveals"][p]
+
+
+@app.get("/drawn/checker/{rnd}/{address}")
+def drawn_checker(rnd: int, address: str) -> dict[str, Any]:
+    """The revealed picks an address checks, in the order its verdicts go (final once reveals are over)."""
+    with _chain_lock:
+        c, picks = _drawn.checks.get(rnd), _drawn.picks.get(rnd) or []
+        model, sha = (drawn.model_at(drawn.start_of(rnd)) if c else None) or ("", "")
+        return {"round": rnd, "address": address, "next_height": _blocks[-1]["height"] + 1,
+                "pick_seed": c["seed"] if c else None, "job_seed": c["job_seed"] if c else None,
+                "model_id": model, "model_sha256": sha,
+                "sheet_in": bool(c and address in c["sheets"]), "opened": bool(c and address in c["opened"]),
+                "picks": [{"address": picks[p][0], "job": picks[p][1]} for p in _drawn.assigned(rnd, address)]}
+
+
+@app.get("/drawn/address/{address}")
+def drawn_address(address: str) -> dict[str, Any]:
+    """The mining key an address registered, and its deposits behind batches."""
+    with _chain_lock:
+        key = _drawn.keys.get(address)
+        return {"address": address, "pubkey": key[0] if key else None,
+                "max_deposit_atoms": key[1] if key else 0, "epoch": key[2] if key else None,
+                "deposit_atoms": _drawn.locked_atoms(address)}
 
 
 @app.get("/work/audit_committee")
@@ -2271,9 +3041,24 @@ def submit_dispute(d: dict[str, Any]) -> dict[str, Any]:
     return {"accepted": True, "would_slash": slashed, "next_height": height}
 
 
+def _matching_tip_locked(height: int) -> int:
+    """The tip per work unit at which a paid job earns its miner as much as
+    the same computing on the chain's own jobs (docs/DRAWN-JOBS.md): what a
+    unit earned there lately, less what a paid unit mints for the miner. A
+    price hint for gateways, no rule. 0 while paid jobs earn enough."""
+    lately = _drawn.token_atoms()
+    if not lately:
+        return 0
+    model = (drawn.model_at(height) or ("", ""))[0]
+    _, weight = (listed_models(height) or {}).get(model, ("", 1))
+    minted = paid_reward_atoms(height) * (100 - VALIDATOR_REWARD_PERCENT) // (100 * max(1, price_work(height)))
+    return max(0, lately // max(1, weight) - minted)
+
+
 @app.get("/work/pending")
 def pending_work() -> dict[str, Any]:
     with _chain_lock:
+        listed = listed_models(_blocks[-1]["height"])
         return {
             "jobs": len(_pending_work),
             "work_units": sum(e["work_units"] for e in _pending_work),
@@ -2286,11 +3071,22 @@ def pending_work() -> dict[str, Any]:
             "seals_empty_blocks": SEAL_EMPTY_BLOCKS,
             "min_burn_atoms_per_unit": burn_floor_per_unit(_blocks[-1]["height"] + 1),
             "min_tx_fee_atoms": MIN_TX_FEE_ATOMS,  # every transfer burns at least this
+            # Enough for any transfer, deposit, swap lock or settlement that pays for no job.
+            "transfer_fee_atoms": _usual_fee(_blocks[-1]["height"] + 1),
+            # Whether the burn a job didn't use goes back to its payer.
+            "returns_unused_burn": _blocks[-1]["height"] + 1 >= JOB_REFUND_FROM_HEIGHT,
             "burn_floor_work_target": BURN_FLOOR_WORK_TARGET,  # bootstrap work per block
-            "burn_floor_median_work": median_work(),
+            # The work a full block is taken to carry: more than it earns no more reward.
+            "burn_floor_median_work": price_work(_blocks[-1]["height"] + 1),
+            "paid_reward_atoms": paid_reward_atoms(_blocks[-1]["height"] + 1),  # what a full block mints
             "burn_floor_window_blocks": BURN_FLOOR_WINDOW_BLOCKS,
             "burn_floor_window_filled": len(_work_window),
             "burn_floor_adaptive_from_height": BURN_FLOOR_ADAPTIVE_FROM_HEIGHT,
+            # What a miner's tip has to be for a paid job to earn as much as the chain's own jobs.
+            "matching_tip_atoms_per_unit": _matching_tip_locked(_blocks[-1]["height"] + 1),
+            # Models the chain records work for (MODEL_LIST); null: any.
+            "models": None if listed is None else {
+                m: {"job_kind": k, "work_weight": w} for m, (k, w) in listed.items()},
         }
 
 
@@ -2310,13 +3106,20 @@ def _snapshot_locked() -> tuple:
         dict(_revealed),
         dict(_reveal_pool),
         [dict(e) for e in _held_pay],
+        _drawn.copy(),
+        dict(_batch_pool),
+        dict(_proof_pool),
     )
 
 
 def _restore_locked(snap: tuple) -> None:
-    global _work_window
+    global _work_window, _drawn
     (balances, nonces, tx_index, mempool, htlcs, htlc_pool, window, bonds, unbonding, disputed, dpool,
-     shown, rpool, held_pay) = snap
+     shown, rpool, held_pay, _drawn, batches, proofs) = snap
+    _batch_pool.clear()
+    _batch_pool.update(batches)
+    _proof_pool.clear()
+    _proof_pool.update(proofs)
     _held_pay[:] = held_pay
     _revealed.clear()
     _revealed.update(shown)
@@ -2339,12 +3142,14 @@ def _restore_locked(snap: tuple) -> None:
     _mempool.update(mempool)
     _htlcs.clear()
     _htlcs.update(htlcs)
+    _open_locks.clear()
+    _open_locks.update((k, int(v["atoms"])) for k, v in htlcs.items() if v["state"] == "open")
     _htlc_pool.clear()
     _htlc_pool.update(htlc_pool)
 
 
 _TX_KINDS = ("transfer", "htlc_lock", "htlc_claim", "htlc_refund", "htlc_release", "bond")
-_ALL_TX_KINDS = _TX_KINDS + ("dispute", "reveal", "noreveal")
+_ALL_TX_KINDS = _TX_KINDS + ("dispute", "reveal", "noreveal", "drawn_batch", "drawn_pay") + _PROOF_KINDS
 
 
 def _entry_txid(entry: dict[str, Any]) -> str:
@@ -2570,14 +3375,22 @@ def seal_block(now: float | None = None) -> dict[str, Any] | None:
         index_mark = len(_tx_index)
         _release_unbonded_locked(height)
         _release_pay_locked(height)
-        entries = _drain_mempool_locked(height, max_txs=MAX_WORK_PER_BLOCK + 100)
+        settled = _settle_drawn_locked(height)
+        fitting = _jobs_that_fit_locked(height)
+        entries = _drain_mempool_locked(height, max_txs=MAX_WORK_PER_BLOCK + 100, jobs=fitting)
+        fits = {e["job_id"] for e in fitting}
+        if settled:
+            _drawn_pay_rows_locked(settled, height)
+            entries.append({"coinbase": False, "drawn_pay": settled})
         included = {_entry_txid(e) for e in entries}
         paid_ids = {e["transfer"]["txid"] for e in entries if "transfer" in e}
         work: list[dict[str, Any]] = []
         keep: list[dict[str, Any]] = []
         for e in _pending_work:
             pay_id = e.get("payment_txid")
-            if pay_id and pay_id in paid_ids:
+            if e["job_id"] not in fits:
+                keep.append(e)  # no room in this block
+            elif pay_id and pay_id in paid_ids:
                 # Its payment was just applied, so it goes in this block even
                 # over the cap: deferring it would charge the payer for work
                 # that is then dropped (and a job-bound payment needs its job).
@@ -2608,6 +3421,10 @@ def seal_block(now: float | None = None) -> dict[str, Any] | None:
                 "outputs": outputs,
             }
         ]
+        if height >= SPOT_RISK_FROM_HEIGHT:
+            txs[0]["check_bps"] = _check_rates_locked(work, outputs)
+        if height >= SUPPLY_PRICE_FROM_HEIGHT:
+            txs[0]["exists_atoms"] = _exists_locked() + sum(int(o["value_atoms"]) for o in outputs)
         txs.extend(entries)
         wroot = block_work_root(work)
         salt = secrets.token_hex(16) if height >= SPOT_CHECK_FROM_HEIGHT else ""
@@ -2641,6 +3458,7 @@ def seal_block(now: float | None = None) -> dict[str, Any] | None:
         _job_heights.update((e["job_id"], height) for e in work)
         _work_window.push_block(block)  # the next floor is measured with this block in
         _vwindow.push_block(block)
+        _drawn.after_block(height, lambda h: draw_seed(_blocks[h]))
         _lookup_locked("")  # index it while it is in memory
         _pending_work[:] = keep
 
@@ -2776,6 +3594,10 @@ def _block_entry_txid(entry: dict[str, Any], height: int) -> str:
         return hashlib.sha256(f"noreveal:{height}".encode()).hexdigest()
     if kind == "reveal":
         return hashlib.sha256(f"reveal:{entry['reveal'].get('job_id', '')}".encode()).hexdigest()
+    if kind == "drawn_pay":
+        return hashlib.sha256(f"drawn_pay:{height}".encode()).hexdigest()
+    if kind == "drawn_batch" or kind in _PROOF_KINDS:
+        return drawn.tx_id(kind, entry[kind])
     if kind == "dispute":
         try:
             return dispute_id(entry["dispute"])
@@ -2793,6 +3615,7 @@ def _block_summary(b: dict[str, Any]) -> dict[str, Any]:
         if k != "coinbase":
             kinds[k] = kinds.get(k, 0) + 1
     coinbase = next((e for e in txs if e.get("coinbase")), None)
+    settled = next((e["drawn_pay"] for e in txs if e.get("drawn_pay")), None)
     return {
         "hash": b["hash"],
         "height": b["height"],
@@ -2805,6 +3628,10 @@ def _block_summary(b: dict[str, Any]) -> dict[str, Any]:
         "tokens_generated": sum(int(e.get("tokens_generated") or 0) for e in work),
         "models": sorted({e.get("model_id", "") for e in work} - {""}),
         "reward_atoms": int(coinbase.get("value_atoms", 0)) if coinbase else 0,
+        # The round of the chain's own jobs this block paid for: coins on top of the reward.
+        "drawn_round": None if settled is None else {
+            "round": settled["round"], "paid": settled["paid"], "burned_atoms": settled["burned_atoms"],
+            "minted_atoms": sum(int(x) for _, x in settled["pay"])},
         "sealer_rank": (b.get("sealer") or {}).get("rank") if isinstance(b.get("sealer"), dict) else None,
         "sealer_address": (b.get("sealer") or {}).get("address") if isinstance(b.get("sealer"), dict) else None,
     }
@@ -2899,6 +3726,30 @@ def _minted_atoms_locked(height: int) -> int:
     return total
 
 
+_drawn_mark: tuple[int, str, int, int] = (0, "", 0, 0)  # (height, hash there, work height, atoms)
+
+
+def _drawn_schedule_locked(tip: int) -> int:
+    """How the chain's own jobs change the schedule up to `tip`: their share
+    of each settled round, less what paid jobs give up from the first on."""
+    global _drawn_mark
+    if tip < drawn.DRAWN_JOBS_FROM_HEIGHT:
+        return 0
+    h, mark_hash, worked, atoms = _drawn_mark
+    if h > tip or (h and _blocks.hash_at(h) != mark_hash):
+        h, worked, atoms = 0, 0, 0
+    for x in range(h + 1, tip + 1):
+        if _blocks.digest_at(x).units:
+            worked += 1
+            full = reward_atoms(worked)
+            atoms -= full - drawn.paid_share(full, x)
+        rnd = drawn.round_at(x, drawn.SETTLE_AT)
+        if rnd is not None:
+            atoms += drawn.pick_atoms(rnd) * drawn.DRAWN_PICKS
+    _drawn_mark = (tip, _blocks.hash_at(tip), worked, atoms)
+    return atoms
+
+
 @app.get("/supply")
 def supply() -> dict[str, Any]:
     """Coin supply for explorers and exchanges, in atoms (1 HRH = 10^8).
@@ -2906,25 +3757,28 @@ def supply() -> dict[str, Any]:
     `exists` is every coin on chain now: spendable balances plus coins in open
     swap locks, validator deposits (active and on their way out) and mining
     pay held until its checks end. `scheduled` is the most the emission
-    schedule allows up to the tip's work height (the schedule counts only
-    blocks with jobs; a block without one mints nothing); `minted` is what the coinbases actually
-    issued (less from REWARD_BY_WORK_FROM_HEIGHT, when a block carries less
+    schedule allows (the chain's own jobs included) up to the tip's work height (the schedule counts only
+    blocks with jobs; a block without one mints nothing); `minted` is what the coinbases and
+    the chain's own jobs actually issued (less from REWARD_BY_WORK_FROM_HEIGHT, when a block carries less
     than the median work); `unminted` = scheduled - minted, never issued;
     `removed` = minted - exists, the coins burned (fees, burns on jobs,
     slashes, unclaimed rewards). There is no premine and no founder allocation."""
     with _chain_lock:
         tip = _blocks[-1]["height"]
-        spendable = sum(int(v) for v in _balances.values())
+        spendable = _balances.total
         locked = {
-            "swap_locks": sum(int(l["atoms"]) for l in _htlcs.values() if l.get("state") == "open"),
-            "validator_deposits": sum(int(v) for v in _bonds.values()),
+            "swap_locks": sum(_open_locks.values()),
+            "validator_deposits": _bonds.total,
             "deposits_unbonding": sum(int(u["atoms"]) for u in _unbonding),
             "held_mining_pay": sum(int(e["atoms"]) for e in _held_pay),
+            "drawn_job_deposits": _drawn.locked_atoms(),
         }
-        exists = spendable + sum(locked.values())
+        exists = _exists_locked()
+        own_jobs = {"minted_atoms": _drawn.minted_atoms, "burned_deposit_atoms": _drawn.burned_atoms}
         worked = _work_window.work_height
-        scheduled = _emitted_atoms_locked(worked)
+        scheduled = _emitted_atoms_locked(worked) + _drawn_schedule_locked(tip)
         minted = _minted_atoms_locked(tip)
+        next_reward = paid_reward_atoms(tip + 1)
     return {
         "height": tip,
         "work_height": worked,
@@ -2933,10 +3787,11 @@ def supply() -> dict[str, Any]:
         "locked_atoms": locked,
         "scheduled_atoms": scheduled,
         "minted_atoms": minted,
+        "chain_jobs": own_jobs,  # the part of minted and removed that the chain's own jobs made
         "unminted_atoms": scheduled - minted,
         "removed_atoms": minted - exists,
         "exists_coins": exists / 100_000_000,
-        "next_block_reward_atoms": reward_atoms(worked + 1),  # at most; scaled by work, 0 without jobs
+        "next_block_reward_atoms": next_reward,  # at most; scaled by work, 0 without jobs
     }
 
 
@@ -3016,9 +3871,15 @@ def wallet_history(address: str, limit: int = 50) -> dict[str, Any]:
 
 
 @app.get("/tx/mempool")
-def tx_mempool() -> dict[str, Any]:
+def tx_mempool(limit: int = 100) -> dict[str, Any]:
+    # A spend is about 11 KB, so the whole queue is megabytes: serving all of it
+    # to anyone would turn MAX_MEMPOOL_BYTES into that much egress per request.
+    # `queued` and `bytes` say how full it is without sending it.
+    limit = max(1, min(int(limit), 500))  # public route: no unbounded responses
     with _chain_lock:
-        return {"txs": [t.model_dump() for t in _mempool.values()]}
+        txs = [t.model_dump() for _, t in zip(range(limit), _mempool.values())]
+        return {"txs": txs, "queued": len(_mempool), "bytes": _mempool.nbytes,
+                "max_bytes": MAX_MEMPOOL_BYTES}
 
 
 # After /tx/mempool: routes match in order, so this one must not shadow it.
@@ -3048,6 +3909,12 @@ def get_tx(txid: str) -> dict[str, Any]:
                 kind = "".join("_" + c.lower() if c.isupper() and j else c.lower() for j, c in enumerate(name))
                 return {"txid": txid, "status": "pending", "kind": kind, "confirmations": 0, "final": False,
                         "tip_height": _blocks[-1]["height"], "entry": body}
+        proof, waiting, tip = _proof_pool.get(txid), list(_batch_pool.values()), _blocks[-1]["height"]
+    if proof is None:  # not under the lock: it hashes every waiting batch
+        proof = next((("drawn_batch", b) for b in waiting if drawn.tx_id("drawn_batch", b) == txid), None)
+    if proof is not None:
+        return {"txid": txid, "status": "pending", "kind": proof[0], "confirmations": 0, "final": False,
+                "tip_height": tip, "entry": proof[1]}
     raise HTTPException(404, "transaction not found")
 
 
@@ -3093,8 +3960,9 @@ def _admit_settle_locked(tx: HtlcClaimTx | HtlcRefundTx | HtlcReleaseTx) -> None
         raise ValueError(f"lock already {lock['state']}")
     if any(getattr(p, "lock_id", None) == tx.lock_id and type(p) is type(tx) for p in _htlc_pool.values()):
         raise ValueError("a settlement for this lock is already queued")
-    if not MIN_TX_FEE_ATOMS <= tx.fee_atoms < lock["atoms"]:
-        raise ValueError(f"fee must be >= {MIN_TX_FEE_ATOMS} and below the locked amount")
+    due = _settle_fee_due(tx, lock, _blocks[-1]["height"] + 1)
+    if not due <= tx.fee_atoms < lock["atoms"]:
+        raise ValueError(f"fee must be >= {due} and below the locked amount")
     if isinstance(tx, HtlcClaimTx):
         check = verify_claim(tx, lock)
     elif isinstance(tx, HtlcReleaseTx):
@@ -3105,6 +3973,10 @@ def _admit_settle_locked(tx: HtlcClaimTx | HtlcRefundTx | HtlcReleaseTx) -> None
         check = verify_refund(tx, lock)
     if not check.ok:
         raise ValueError(check.error)
+    if _htlc_pool.nbytes + space.size(tx.model_dump()) > MAX_SETTLE_POOL_BYTES:
+        # Never evicted in favour of a better payer: a claim that waits past
+        # its lock's expiry loses the coins to the refund.
+        raise ValueError("the queue of unconfirmed settlements is full; retry after a block")
     _htlc_pool[tx.txid] = tx
 
 
@@ -3282,7 +4154,7 @@ _SETTLE_TYPES = {"htlc_claim": HtlcClaimTx, "htlc_refund": HtlcRefundTx, "htlc_r
 
 def _pools_locked() -> tuple:
     """What is waiting for a block, before a sync rebuilds state (which empties the pools)."""
-    return dict(_mempool), dict(_htlc_pool), dict(_dispute_pool), dict(_reveal_pool), list(_pending_work)
+    return dict(_mempool), dict(_htlc_pool), dict(_dispute_pool), dict(_reveal_pool), list(_pending_work), (dict(_batch_pool), dict(_proof_pool))
 
 
 def _requeue_locked(pools: tuple, replaced: list[dict[str, Any]]) -> dict[str, int]:
@@ -3296,7 +4168,7 @@ def _requeue_locked(pools: tuple, replaced: list[dict[str, Any]]) -> dict[str, i
     valid in its job's block, so it is kept only while its job is queued. Stale work (a
     committee or seed the new chain no longer accepts) is dropped by seal_block as usual.
     """
-    mempool, htlc_pool, disputes, reveals, work = pools
+    mempool, htlc_pool, disputes, reveals, work, (batches, proofs) = pools
     spends: dict[str, Any] = dict(mempool)
     settles: dict[str, Any] = dict(htlc_pool)
     disputes, reveals = dict(disputes), dict(reveals)
@@ -3315,6 +4187,11 @@ def _requeue_locked(pools: tuple, replaced: list[dict[str, Any]]) -> dict[str, i
                 disputes.setdefault(dispute_id(t["dispute"]), t["dispute"])
             if t.get("reveal"):
                 reveals.setdefault(t["reveal"]["job_id"], t["reveal"])
+            if t.get("drawn_batch"):
+                batches.setdefault(t["drawn_batch"]["address"], t["drawn_batch"])
+            for k in _PROOF_KINDS:
+                if t.get(k):
+                    proofs.setdefault(drawn.tx_id(k, t[k]), (k, t[k]))
         orphaned.extend(e for e in (b.get("pouw") or {}).get("work") or [] if not is_pruned(e))
     queued: set[str] = set()
     jobs: list[dict[str, Any]] = []
@@ -3328,7 +4205,7 @@ def _requeue_locked(pools: tuple, replaced: list[dict[str, Any]]) -> dict[str, i
         if getattr(tx, "job_commitment", "") and txid not in payments:
             continue  # its job is gone: on its own it would make the block invalid
         try:
-            _admit_tx_locked(tx)
+            _admit_tx_locked(tx, pays_job=txid in payments)
             back["spends"] += 1
         except ValueError:
             pass
@@ -3351,6 +4228,14 @@ def _requeue_locked(pools: tuple, replaced: list[dict[str, Any]]) -> dict[str, i
         if not _check_reveal_tx(r, height):
             _reveal_pool[jid] = r
             back["reveals"] += 1
+    for a, b in batches.items():
+        if not _check_batch_locked(b, height):  # its stamp was checked when it was queued, or in its block
+            _batch_pool[a] = b
+            back["batches"] = back.get("batches", 0) + 1
+    for pid, (k, t) in proofs.items():
+        if not _drawn.proof_refusal(k, t, height):
+            _proof_pool[pid] = (k, t)
+            back["proofs"] = back.get("proofs", 0) + 1
     # A job whose payment did not make it back is dropped by seal_block; keep the queue in order.
     _pending_work[:] = jobs
     back["jobs"] = len(jobs)
@@ -3484,7 +4369,7 @@ def _extend_locked(blocks: list[dict[str, Any]]) -> dict[str, Any]:
     old = _blocks[:]
     held = dict(_held)  # running self-pay jobs keep their reservations if still valid
     pools = _pools_locked()
-    for pool in (_mempool, _htlc_pool, _dispute_pool, _reveal_pool, _held):
+    for pool in (_mempool, _htlc_pool, _dispute_pool, _reveal_pool, _held, _batch_pool, _proof_pool):
         pool.clear()
     _pending_work.clear()
     try:
@@ -3500,7 +4385,7 @@ def _extend_locked(blocks: list[dict[str, Any]]) -> dict[str, Any]:
     requeued = _requeue_locked(pools, [])
     for txid, (tx, exp, gw) in sorted(held.items(), key=lambda kv: kv[1][0].nonce):
         try:
-            _admit_tx_locked(tx)
+            _admit_tx_locked(tx, pays_job=True)
         except ValueError:
             continue  # its job landed in one of the new blocks, or its nonce is used
         _mempool.pop(txid, None)
@@ -3682,7 +4567,7 @@ def _sync_from(peer_url: str, http: Any = None, upstream: bool = False) -> dict[
             raise HTTPException(
                 409, f"peer chain forks {local_height - common} blocks back; the limit is {MAX_REORG_BLOCKS}")
         seen: set[str] = set()
-        window = WorkWindow(BURN_FLOOR_WINDOW_BLOCKS)
+        window = _new_window()
         vwindow = ValidatorWindow()
         vwindow.push_block(_genesis)
         disputed: set[str] = set()
@@ -3726,7 +4611,7 @@ def _sync_from(peer_url: str, http: Any = None, upstream: bool = False) -> dict[
         requeued = _requeue_locked(pools, old[common + 1:])
         for txid, (tx, exp, gw) in sorted(held.items(), key=lambda kv: kv[1][0].nonce):
             try:
-                _admit_tx_locked(tx)  # still valid on the new chain?
+                _admit_tx_locked(tx, pays_job=True)  # still valid on the new chain?
             except ValueError:
                 continue
             _mempool.pop(txid, None)
@@ -4064,7 +4949,7 @@ def _submit_gossip(path: str, body: bytes, urls: list[str]) -> None:
 # signatures and payment itself. A job id fits in one block and a nonce is
 # spent once, so a copy that arrives twice is refused, never applied twice.
 _GOSSIP_POST = {
-    "/tx/send": "/tx/send", "/bond/send": "/bond/send",
+    "/tx/send": "/tx/send", "/bond/send": "/bond/send", "/drawn/batch": "/drawn/batch", "/drawn/proof": "/drawn/proof",
     "/work/submit": "/work/relay", "/work/relay": "/work/relay",
     "/work/hold": "/work/hold", "/work/release": "/work/release",
     "/work/reveal": "/work/reveal", "/work/dispute": "/work/dispute",

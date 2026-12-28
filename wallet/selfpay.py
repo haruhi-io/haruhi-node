@@ -41,6 +41,7 @@ import httpx
 from proto.chat import ChatError, decode_output, job_prompt, parse_chat, read_tool_output
 from proto.schemas import (
     DEFAULT_JOB_KIND, ChatMessage, InferenceJob, JobResult, canonical_job_params, job_accepted,
+    priority_memo,
 )
 from proto.signing import miner_id_of, result_message, validator_address, verify, vote_message
 from proto.units import hrh
@@ -91,6 +92,7 @@ def check_request(
     tool_choice: Any = None,
     response_format: Any = None,
     embed_input: Any = None,
+    priority_atoms: int = 0,
 ) -> dict[str, Any]:
     """Return the payment request if it is safe to sign, else raise SelfPayRefused.
     `tools`, `tool_choice`, `response_format`: as sent (chat jobs);
@@ -165,6 +167,10 @@ def check_request(
     atoms, fee = int(pay.get("atoms", 0)), int(pay.get("fee_atoms", 0))
     if atoms <= 0 or fee < 0:
         refuse("amounts are not positive")
+    memo = str(pay.get("memo") or "")
+    if memo and (not priority_atoms or memo != priority_memo(priority_atoms)):
+        # The one memo a job payment may carry: it burns that much for good.
+        refuse(f"the payment carries a memo you didn't ask for ({memo!r})")
     if atoms + fee > max_atoms:
         refuse(f"it costs {hrh(atoms + fee)}; your limit is {hrh(max_atoms)}")
     return pay
@@ -179,6 +185,7 @@ def sign_request(pay: dict[str, Any], keypair: Keypair) -> TransferTx:
         fee_atoms=int(pay["fee_atoms"]),
         nonce=int(pay["nonce"]),
         job_commitment=pay["job_commitment"],
+        memo=str(pay.get("memo") or ""),
     )
 
 
@@ -637,7 +644,8 @@ def pay_and_run(
         else:
             pay = check_request(prepared, address=address, messages=messages, model=model,
                                 max_tokens=max_tokens, temperature=temperature, max_atoms=max_atoms,
-                                job_id=job_id, tip_height=tip, miner_address=miner or None, **request)
+                                job_id=job_id, tip_height=tip, miner_address=miner or None,
+                                priority_atoms=priority_atoms, **request)
             if confirm is not None and not confirm(prepared):
                 raise SelfPayRefused("not signing: cancelled")
             tx = sign_request(pay, keypair)

@@ -112,7 +112,7 @@ _POUW_BASE = {
 _CHAIN = {"accepted": True, "queued": True, "next_height": 1413, "pending_jobs": 1, "seals_in_s": 41}
 
 EX_COMPLETION_SELF = {**_COMPLETION_BASE, "pouw": {
-    **_POUW_BASE, "paid_by": _PAYER, "payment_txid": "a1f3…", "charged_atoms": 5376000000,
+    **_POUW_BASE, "paid_by": _PAYER, "payment_txid": "a1f3…", "charged_atoms": 5376000000, "returned_atoms": 0,
     "fee_burned_atoms": 2688000000, "fee_to_miner_atoms": 2688000000, "priority_atoms": 0,
     "quote": EX_QUOTE, "chain": _CHAIN}}
 

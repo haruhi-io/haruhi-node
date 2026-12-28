@@ -34,6 +34,16 @@ reward(h) = max(decay(h), T)
 
 Once `decay(h) < T`, every block with work pays at most `T` forever (tail emission).
 
+The curve is the one above, but it is **computed in integers**, never in
+floating point: the reward is a consensus rule to the atom, and `pow` is not
+correctly rounded and differs between libm implementations. At height 1,163,182
+the value is `107541913.49999991…`, eight hundredths of a millionth of an atom
+below a rounding boundary, so two nodes built against different C libraries
+could have minted coinbases one atom apart and forked for good. Each whole
+halving is a shift and the rest comes from a table of per-bit decay factors, so
+every node gets the same integer. The values are unchanged from the floating
+point schedule at every height, so nothing already sealed moved.
+
 A block without jobs mints nothing and doesn't move `h`, so a quiet minute
 leaves the schedule where it was ([BLOCKS-WITHOUT-JOBS.md](BLOCKS-WITHOUT-JOBS.md)).
 Before blocks without jobs existed, a quiet minute made no block at all, so
@@ -58,7 +68,7 @@ Reference implementation: [`chain/emission.py`](../chain/emission.py).
 
 - **On-chain tx fees** (transfers, locks, claims, refunds): **100% burned**, none to miners. Every tx carries at least `MIN_TX_FEE_ATOMS` (1000) ([chain/node.py](../chain/node.py)).
 - **Paid inference jobs** (from work height `FEE_REQUIRED_FROM_HEIGHT`, default 1440: the 1,440th block with work, blocks without jobs not counted): each job's payment must burn at least `burn_floor_per_unit(h) * work_units`. The floor adapts to real traffic: `reward(h) / median work units per block` over the last 1,440 blocks with work ("The adaptive burn floor" below). See [pouw.md](pouw.md) "Paying for requests".
-- **Gateway pricing:** the reference gateway prices each job at the burn floor for its work plus a tip for the miner, `MINER_TIP_BPS` of the floor (default 1000 = 10%). The payer's transfer burns the floor and pays the rest to the miner; a miner that asks more than the least price keeps the difference. The burn is about what the job's work mints, so a payer gives back the coins their job creates, and the miner earns that mint from the block reward plus the tip. The payer signs it from their own wallet; the gateway holds no coins.
+- **Gateway pricing:** the reference gateway prices each job at the burn floor for its work plus a tip for the miner, `MINER_TIP_BPS` of the floor (default 1000 = 10%). The payer's transfer burns the floor and pays the rest to the miner; a miner that asks more than the least price keeps the difference. Once the chain's own jobs are on, the tip rises to what they pay for the same computing, if that is more (DRAWN-JOBS.md "Part 4"; `MATCH_DRAWN_PAY=0` turns it off). The burn is about what the job's work mints, so a payer gives back the coins their job creates, and the miner earns that mint from the block reward plus the tip. The payer signs it from their own wallet; the gateway holds no coins.
 - High inference volume increases burns, offsetting tail inflation.
 - Net issuance ≈ `tail_emission - burned_fees` (can be negative in high-usage epochs).
 

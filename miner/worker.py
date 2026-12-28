@@ -160,6 +160,7 @@ class MinerWorker:
         self._running: set[str] = set()  # traced job ids being generated right now
         self._trace_keep = int(os.getenv("TRACE_KEEP") or 1000)
         self._trace_lock = threading.Lock()
+        self.drawn: Any = None  # the chain's own jobs (miner/drawn.py), set by the launcher
         # Saved here too, so a restart inside a reveal window loses nothing.
         self._trace_dir = Path(os.environ["TRACE_DIR"]) if os.getenv("TRACE_DIR") else None
         self._load_traces()
@@ -553,7 +554,8 @@ class MinerWorker:
         """Earlier jobs still inside their spot-check window: shutting the
         miner down before this is 0 risks a missed reveal."""
         with self._trace_lock:
-            return sum(1 for r in self._traces.values() if not r["settled"])
+            n = sum(1 for r in self._traces.values() if not r["settled"])
+        return n + (self.drawn.pending() if self.drawn is not None else 0)
 
     def post_due_reveals(self, chain_url: str | list[str], http: Any = None) -> int:
         """Ask the chain which of this miner's recent jobs it selected for a
@@ -722,6 +724,8 @@ class MinerWorker:
         else:
             if self._engine is None:
                 return None, "this miner runs without the batch engine (N_PARALLEL=1) and can't replay"
+            if not all(0 <= t < self._engine.n_vocab for t in emitted):
+                return False, "a committed token is not in the model's vocabulary"
             tokens, stop = self._prompt_tokens(job)
             raw = self._llm.detokenize(emitted).decode("utf-8", errors="ignore")
             hit = next((s for s in stop if s and s in raw), None)

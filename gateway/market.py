@@ -19,7 +19,7 @@ import math
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +71,8 @@ class CapacityMarket:
         self.offer_ttl_s = OFFER_TTL_S if offer_ttl_s is None else offer_ttl_s
         self.models: dict[str, ModelInfo] = {}
         self.offers: dict[str, CapacityOffer] = {}
+        # The chain's own model list (MODEL_LIST), id -> weight; None: it takes any model.
+        self.listed: dict[str, int] | None = None
         self.pinned: set[str] = set()  # in-process miners: never go stale
         # Order in which miners were last handed a job, for rotating equal offers.
         self._last_assigned: dict[str, int] = {}
@@ -103,7 +105,17 @@ class CapacityMarket:
 
         A catalog id keeps its catalog pin and work weight. `sha256:<hex>`
         names exactly that file: if the catalog pins the same hash it gets that
-        entry's weight and RAM floor, otherwise weight 1 and no floor."""
+        entry's weight and RAM floor, otherwise weight 1 and no floor.
+
+        Where the chain has a model list, an id that isn't on it names nothing
+        (its work would be refused), and the chain's weight counts."""
+        spec = self._spec(model_id)
+        if spec is None or self.listed is None:
+            return spec
+        weight = self.listed.get(model_id)
+        return None if weight is None else replace(spec, work_weight=weight)
+
+    def _spec(self, model_id: str) -> ModelSpec | None:
         info = self.models.get(model_id)
         if info is not None:
             return ModelSpec(model_id, True, (info.gguf_sha256 or "").lower() or None,
@@ -205,10 +217,12 @@ class CapacityMarket:
         """`sha256:<hex>` -> names miners gave it, for every file a live miner
         declares that the catalog does not pin."""
         pins = self.catalog_pins()
+        listed = self.listed
         out: dict[str, set[str]] = {}
         for o in self.live_offers():
             for m in o.models:
-                if m.gguf_sha256 and m.gguf_sha256 not in pins:
+                if (m.gguf_sha256 and m.gguf_sha256 not in pins
+                        and (listed is None or hash_model_id(m.gguf_sha256) in listed)):
                     out.setdefault(hash_model_id(m.gguf_sha256), set()).add(m.model_id)
         return {k: sorted(v) for k, v in sorted(out.items())}
 
@@ -234,6 +248,10 @@ class CapacityMarket:
                    requested: str, floor_atoms: int = 0, require_payout: bool = False,
                    require_sealing: bool = False, miner_address: str = "") -> Quote:
         spec = self.spec(model_id)
+        if spec is None and self.listed is not None and self._spec(model_id) is not None:
+            return self._refuse(requested, model_id, max_tokens, "unknown_model",
+                                f"{model_id!r} is not on this network's model list, so the chain "
+                                "wouldn't record the job")
         if spec is None:
             return self._refuse(requested, model_id, max_tokens, "unknown_model",
                                 f"{model_id!r} is not in this gateway's catalog; to ask for any other "

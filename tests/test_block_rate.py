@@ -26,7 +26,9 @@ INTERVAL = chain_node.BLOCK_INTERVAL_S
 
 def _reset() -> None:
     chain_node._blocks[:] = [chain_node._genesis]
-    chain_node._work_window = WorkWindow(chain_node.BURN_FLOOR_WINDOW_BLOCKS)
+    chain_node._work_window = chain_node._new_window()
+    chain_node._htlcs.clear()
+    chain_node._open_locks.clear()
     chain_node._vwindow = chain_node.ValidatorWindow()
     chain_node._vwindow.push_block(chain_node._genesis)
     chain_node._held.clear()
@@ -38,6 +40,9 @@ def _reset() -> None:
     chain_node._revealed.clear()
     chain_node._reveal_pool.clear()
     chain_node._held_pay.clear()
+    chain_node._drawn = chain_node.drawn.DrawnBook()
+    chain_node._batch_pool.clear()
+    chain_node._proof_pool.clear()
     chain_node._balances.clear()
     chain_node._nonces.clear()
     chain_node._mempool.clear()
